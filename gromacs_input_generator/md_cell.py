@@ -45,18 +45,23 @@ def parse_cell_json(text) -> dict:
         raise CellError("moleditpy_cell has no usable 'lattice'.") from exc
     if lattice.shape != (3, 3) or not np.all(np.isfinite(lattice)):
         raise CellError("moleditpy_cell 'lattice' must be three finite 3-vectors.")
-    origin = data.get("origin", [0.0, 0.0, 0.0])
     try:
-        origin = np.asarray(origin, dtype=float).reshape(3)
+        origin = np.asarray(data.get("origin", [0.0, 0.0, 0.0]), dtype=float)
     except (TypeError, ValueError) as exc:
         raise CellError("moleditpy_cell 'origin' must be three numbers.") from exc
+    if origin.shape != (3,) or not np.all(np.isfinite(origin)):
+        raise CellError("moleditpy_cell 'origin' must be three numbers.")
     pbc = data.get("pbc", [True, True, True])
-    if not isinstance(pbc, (list, tuple)) or len(pbc) != 3:
-        pbc = [True, True, True]
+    if (
+        not isinstance(pbc, (list, tuple))
+        or len(pbc) != 3
+        or not all(isinstance(v, bool) for v in pbc)
+    ):
+        raise CellError("moleditpy_cell 'pbc' must be three booleans.")
     volume = float(np.linalg.det(lattice))
     if abs(volume) < 1e-6:
         raise CellError("moleditpy_cell lattice is singular (zero volume).")
-    return {"lattice": lattice, "origin": origin, "pbc": [bool(v) for v in pbc]}
+    return {"lattice": lattice, "origin": origin, "pbc": list(pbc)}
 
 
 def cell_to_json(lattice, origin=(0.0, 0.0, 0.0), pbc=(True, True, True)) -> str:

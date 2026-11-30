@@ -34,6 +34,25 @@ def test_origin_defaults_to_zero():
     assert np.allclose(cell["origin"], 0)
 
 
+def test_parse_cell_json_boundary_validation():
+    with pytest.raises(md_cell.CellError):
+        md_cell.parse_cell_json({"lattice": np.diag([1.0, 1.0, 5e-7]).tolist()})
+    cell = md_cell.parse_cell_json({"lattice": np.diag([1.0, 1.0, 2e-6]).tolist()})
+    assert np.allclose(cell["lattice"], np.diag([1.0, 1.0, 2e-6]))
+    eye = np.eye(3).tolist()
+    for bad in (
+        {"lattice": eye, "pbc": True},
+        {"lattice": eye, "pbc": [1, 1, 1]},
+        {"lattice": eye, "pbc": [True, True]},
+        {"lattice": eye, "pbc": None},
+        {"lattice": eye, "origin": None},
+        {"lattice": eye, "origin": [0.0, 0.0]},
+        {"lattice": eye, "origin": [0.0, 0.0, float("nan")]},
+    ):
+        with pytest.raises(md_cell.CellError):
+            md_cell.parse_cell_json(bad)
+
+
 def _random_rotation(seed):
     rng = np.random.default_rng(seed)
     q, r = np.linalg.qr(rng.normal(size=(3, 3)))

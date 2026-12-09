@@ -39,6 +39,11 @@ def parse_cell_json(text) -> dict:
         data = text
     if not isinstance(data, dict):
         raise CellError("moleditpy_cell must be a JSON object.")
+    version = data.get("version", 1)
+    if type(version) is not int or version != 1:
+        raise CellError(
+            f"moleditpy_cell: unsupported record version {version!r}; this plugin reads version 1."
+        )
     try:
         lattice = np.asarray(data["lattice"], dtype=float)
     except (KeyError, TypeError, ValueError) as exc:
@@ -68,6 +73,7 @@ def cell_to_json(lattice, origin=(0.0, 0.0, 0.0), pbc=(True, True, True)) -> str
     lattice = np.asarray(lattice, dtype=float)
     return json.dumps(
         {
+            "version": 1,
             "lattice": [[float(v) for v in row] for row in lattice],
             "origin": [float(v) for v in origin],
             "pbc": [bool(v) for v in pbc],

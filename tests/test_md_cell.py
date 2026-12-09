@@ -139,3 +139,12 @@ def test_read_cell_property_from_rdkit_like_object():
     assert np.allclose(cell["lattice"], np.eye(3) * 5)
     with pytest.raises(md_cell.CellError):
         md_cell.read_cell_property(_Mol({"moleditpy_cell": "{"}))
+
+
+def test_cell_record_version():
+    text = md_cell.cell_to_json(np.diag([10.0, 11.0, 12.0]))
+    assert json.loads(text)["version"] == 1
+    for version in (2, "1", 1.0, True, None):
+        data = dict(json.loads(text), version=version)
+        with pytest.raises(md_cell.CellError, match="version"):
+            md_cell.parse_cell_json(json.dumps(data))

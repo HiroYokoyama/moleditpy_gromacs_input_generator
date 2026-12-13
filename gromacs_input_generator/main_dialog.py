@@ -731,7 +731,8 @@ class GromacsInputDialog(QDialog):
             self.box_label.setText("; ".join(self.bundle.errors))
         self._set_files(self.bundle.files)
         self.save_btn.setEnabled(self.bundle.ok and bool(self.bundle.files))
-        self.check_btn.setEnabled(bool(self.gmx_path) and self.bundle.ok)
+        running = self._worker is not None and self._worker.isRunning()
+        self.check_btn.setEnabled(bool(self.gmx_path) and self.bundle.ok and not running)
 
     def _update_system_summary(self, model, cell_source):
         topo = self.bundle.topology if self.bundle else None
@@ -792,6 +793,7 @@ class GromacsInputDialog(QDialog):
 
     # -------------------------------------------------------------- actions
     def save_files(self, directory=None):
+        self._model_key = None
         self.update_preview()
         if not self.bundle or not self.bundle.ok:
             QMessageBox.warning(self, PLUGIN_NAME, "Nothing to save:\n" + self.messages.toPlainText())
@@ -823,6 +825,10 @@ class GromacsInputDialog(QDialog):
         return written
 
     def run_check(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._model_key = None
+        self.update_preview()
         if not self.bundle or not self.bundle.ok or not self.gmx_path:
             return
         stages = mdp.enabled_stages(self.read_settings()["mdp"])

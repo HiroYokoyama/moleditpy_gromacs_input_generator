@@ -90,7 +90,9 @@ def test_index_groups():
     bundle = writer.build_bundle(example_system(), {})
     ndx = bundle.files["index.ndx"]
     groups = writer.index_groups(bundle.topology)
-    assert list(groups) == ["System", "Water", "Ion", "Water_and_ions", "Other", "non-Water"]
+    assert list(groups) == [
+        "System", "Water", "Ion", "Water_and_ions", "non-Water_and_ions", "Other", "non-Water",
+    ]
     assert groups["Water_and_ions"] == list(range(10, 18))
     assert groups["Other"] == list(range(1, 10))
     assert "[ Water_and_ions ]" in ndx

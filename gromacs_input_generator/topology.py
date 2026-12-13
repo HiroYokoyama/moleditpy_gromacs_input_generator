@@ -174,19 +174,23 @@ def _add_atomtype(atomtypes: dict[str, dict], name: str, element: str, mass: flo
     return new_name
 
 
-def _moltype_from_mdff(mt: dict, model: SystemModel, start: int, atomtypes, warnings) -> MolType:
+def _moltype_from_mdff(mt: dict, model: SystemModel, start: int, atomtypes, warnings,
+                       clean_name: str | None = None) -> MolType:
+    name = clean_name or _clean_name(mt["name"], "MOL")
     indices = list(range(start, start + len(mt["atoms"])))
-    resnrs, resnames = _residue_fields(model, indices, mt["name"])
+    resnrs, resnames = _residue_fields(model, indices, name)
     atoms = []
     for k, atom in enumerate(mt["atoms"]):
         element = atom["element"].capitalize() or model.atoms[start + k].element
-        mass = atom["mass"] or model.atoms[start + k].mass
+        mass = float(atom["mass"]) if atom["mass"] is not None else model.atoms[start + k].mass
+        raw_type = re.sub(r"\s+", "_", str(atom["type"]).strip()) or f"T_{element}"
+        raw_name = re.sub(r"\s+", "_", str(atom["name"]).strip()) or f"{element}{k + 1}"
         type_name = _add_atomtype(
-            atomtypes, atom["type"], element, mass, atom["sigma"], atom["epsilon"], warnings
+            atomtypes, raw_type, element, mass, atom["sigma"], atom["epsilon"], warnings
         )
         atoms.append(
             {
-                "name": atom["name"][:5],
+                "name": raw_name[:5],
                 "type": type_name,
                 "charge": atom["charge"],
                 "mass": mass,
@@ -195,7 +199,7 @@ def _moltype_from_mdff(mt: dict, model: SystemModel, start: int, atomtypes, warn
                 "element": element,
             }
         )
-    result = MolType(name=mt["name"], source="mdff", atoms=atoms, nrexcl=mt["exclusions_nrexcl"])
+    result = MolType(name=name, source="mdff", atoms=atoms, nrexcl=mt["exclusions_nrexcl"])
     result.bonds = [(b["i"], b["j"], b["r0"], b["k"]) for b in mt["bonds"]]
     result.angles = [(a["i"], a["j"], a["k_atom"], a["theta0"], a["k"]) for a in mt["angles"]]
     for t in mt["torsions"]:
@@ -284,12 +288,18 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
         spans, cov_warnings = coverage(mdff_doc, natoms)
         warnings.extend(cov_warnings)
         warnings.extend(element_mismatches(mdff_doc, spans, model.elements))
-        for start, end, type_name in spans:
-            if type_name not in moltypes:
-                moltypes[type_name] = _moltype_from_mdff(
-                    mdff_doc["types_by_name"][type_name], model, start, atomtypes, warnings
+        mdff_names: dict[str, str] = {}
+        for start, end, raw_name in spans:
+            if raw_name not in mdff_names:
+                clean = _clean_name(raw_name, "MOL")
+                if clean in moltypes:
+                    clean = _unique(clean, moltypes)
+                mdff_names[raw_name] = clean
+                moltypes[clean] = _moltype_from_mdff(
+                    mdff_doc["types_by_name"][raw_name], model, start, atomtypes, warnings,
+                    clean_name=clean,
                 )
-            blocks.append(Block(type_name, list(range(start, end))))
+            blocks.append(Block(mdff_names[raw_name], list(range(start, end))))
             for i in range(start, end):
                 covered[i] = True
 
@@ -316,17 +326,23 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
             continue
         if not partial and fragment.kind == "ion":
             element = model.atoms[fragment.atoms[0]].element
-            ion = _ion_moltype(element, water_model, atomtypes, warnings)
-            if ion is not None:
-                if ion.name not in moltypes:
-                    moltypes[ion.name] = ion
+            params = ff_tables.ion_parameters(element, water_model)
+            if params is not None:
+                name = params["name"]
+                if name in moltypes and moltypes[name].source != "ion":
+                    name = _unique(name, moltypes)
+                if name not in moltypes:
+                    ion = _ion_moltype(element, water_model, atomtypes, warnings)
+                    ion.name = name
+                    moltypes[name] = ion
+                ion = moltypes[name]
                 formal = model.atoms[fragment.atoms[0]].formal_charge
                 if formal and abs(formal - ion.charge) > 1e-6:
                     warnings.append(
                         f"Atom {fragment.atoms[0] + 1} ({element}) has formal charge {formal:+d} "
                         f"but the built-in ion carries {ion.charge:+.0f}."
                     )
-                blocks.append(Block(ion.name, list(fragment.atoms)))
+                blocks.append(Block(name, list(fragment.atoms)))
                 continue
         key = fragment.signature if not partial else ("partial", tuple(todo))
         if key in by_signature and not partial:
@@ -356,6 +372,11 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
             "No parameters for: " + ", ".join(names) + ". Their .itp files are skeletons "
             "with TODO markers; build parameters with the Force Field Builder plugin "
             "(moleditpy-mdff JSON) and load that file here."
+        )
+    if rule != 2 and any(mt.source in ("water", "ion") for mt in moltypes.values()):
+        warnings.append(
+            f"The force-field file uses combination rule {rule}, while built-in water/ion "
+            "parameters are calibrated for rule 2 (Lorentz-Berthelot)."
         )
     if not topo.has_todo and abs(topo.total_charge) > 1e-3:
         warnings.append(f"The system is not neutral (net charge {topo.total_charge:+.4f} e); PME will add a uniform background.")
@@ -437,14 +458,24 @@ def write_itp(mt: MolType, gen_pairs: bool = True) -> str:
             lines += [f"{i + 1:5d} {j + 1:5d}" for i, j in mt.connectivity]
         return "\n".join(lines) + "\n"
     if mt.settles is not None:
-        o = mt.settles[0]
+        o, doh, dhh = mt.settles
         others = [k for k in range(mt.size) if k != o]
-        lines += ["", "#ifndef FLEXIBLE", "", "[ settles ]", "; OW  funct  doh  dhh",
-                  f"{o + 1}  1  {mt.settles[1]:.5f}  {mt.settles[2]:.5f}", "", "[ exclusions ]"]
-        members = [o] + others
-        for a in members:
-            lines.append("  ".join(str(x + 1) for x in [a] + [m for m in members if m != a]))
-        lines += ["", "#else"]
+        if o == 0 and mt.size == 3:
+            lines += ["", "#ifndef FLEXIBLE", "", "[ settles ]", "; OW  funct  doh  dhh",
+                      f"1  1  {doh:.5f}  {dhh:.5f}", "", "[ exclusions ]",
+                      "1  2  3", "2  1  3", "3  1  2", "", "#else"]
+        else:
+            # GROMACS SETTLE requires OW at index 1 followed by OW+1, OW+2; use constraints otherwise.
+            lines += ["", "#ifndef FLEXIBLE", "", "[ constraints ]", ";  ai    aj funct   b0 (nm)"]
+            for h in others:
+                lines.append(f"{o + 1:5d} {h + 1:5d}     1 {doh:12.6f}")
+            if len(others) == 2:
+                lines.append(f"{others[0] + 1:5d} {others[1] + 1:5d}     1 {dhh:12.6f}")
+            lines += ["", "[ exclusions ]"]
+            members = [o] + others
+            for a in members:
+                lines.append("  ".join(str(x + 1) for x in [a] + [m for m in members if m != a]))
+            lines += ["", "#else"]
     if mt.bonds:
         lines += ["", "[ bonds ]", ";  ai    aj funct   b0 (nm)       kb (kJ/mol/nm^2)"]
         lines += [f"{i + 1:5d} {j + 1:5d}     1 {r0:12.6f} {k:16.4f}" for i, j, r0, k in mt.bonds]

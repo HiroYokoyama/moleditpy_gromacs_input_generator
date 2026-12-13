@@ -132,8 +132,10 @@ def write_gro(topo: Topology, coords_angstrom, box_angstrom, title: str) -> str:
 
 def index_groups(topo: Topology) -> dict[str, list[int]]:
     """1-based serials in topology order: System, Protein, Water_and_ions, Other, ..."""
-    groups: dict[str, list[int]] = {"System": [], "Protein": [], "Water": [], "Ion": [],
-                                    "Water_and_ions": [], "Other": [], "non-Water": []}
+    groups: dict[str, list[int]] = {
+        "System": [], "Protein": [], "Water": [], "Ion": [],
+        "Water_and_ions": [], "non-Water_and_ions": [], "Other": [], "non-Water": [],
+    }
     serial = 0
     for block in topo.blocks:
         mt = topo.moltypes[block.moltype]
@@ -156,6 +158,8 @@ def index_groups(topo: Topology) -> dict[str, list[int]]:
             groups[kind].append(serial)
             if kind in ("Water", "Ion"):
                 groups["Water_and_ions"].append(serial)
+            else:
+                groups["non-Water_and_ions"].append(serial)
             if kind != "Water":
                 groups["non-Water"].append(serial)
     return {name: members for name, members in groups.items() if members}
@@ -198,6 +202,11 @@ def build_bundle(model, settings: dict, mdff_doc=None, cell_prop=None, cif_latti
     topo = build_topology(model, mdff_doc, settings["water_model"])
     warnings = list(topo.warnings)
     warnings.insert(0, f"Box: {box.source}; {md_cell.describe(gmx_box)}")
+    if cell_prop and cell_prop.get("pbc") and list(cell_prop["pbc"]) != [True, True, True]:
+        warnings.append(
+            f"The cell property specifies non-3D periodicity ({cell_prop['pbc']}); "
+            "GROMACS .mdp files use pbc = xyz."
+        )
 
     base = (settings.get("basename") or "conf").strip() or "conf"
     conf = f"{base}.gro"

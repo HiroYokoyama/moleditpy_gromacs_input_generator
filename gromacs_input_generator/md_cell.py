@@ -168,7 +168,11 @@ def gro_box_line(box_angstrom) -> str:
         values = diag
     else:
         values = diag + [box[0, 1], box[0, 2], box[1, 0], box[1, 2], box[2, 0], box[2, 1]]
-    return "".join(f"{v:10.5f}" for v in values)
+    parts = [f"{v:10.5f}" for v in values]
+    out = parts[0]
+    for p in parts[1:]:
+        out += (" " if not p.startswith(" ") else "") + p
+    return out
 
 
 def minimum_box_width(box_angstrom) -> float:

@@ -18,9 +18,11 @@ def find_gmx() -> str | None:
     return None
 
 
-def grompp_command(gmx: str, stage: str, conf: str, index: str = "") -> list:
+def grompp_command(gmx: str, stage: str, conf: str, index: str = "", posres: bool = False) -> list:
     command = [gmx, "grompp", "-f", f"{stage}.mdp", "-c", conf, "-p", "topol.top",
                "-o", "check.tpr", "-maxwarn", "0"]
+    if posres:
+        command += ["-r", conf]
     if index:
         command += ["-n", index]
     return command
@@ -38,11 +40,12 @@ def run_grompp(files: dict, conf: str, stage: str = "em", gmx: str | None = None
     if f"{stage}.mdp" not in files:
         return False, f"{stage}.mdp is not part of the generated files."
     index = "index.ndx" if "index.ndx" in files else ""
+    posres = "-DPOSRES" in files[f"{stage}.mdp"]
     with tempfile.TemporaryDirectory(prefix="moleditpy_gmx_") as tmp:
         for name, text in files.items():
             with open(os.path.join(tmp, name), "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(text)
-        command = grompp_command(gmx, stage, conf, index)
+        command = grompp_command(gmx, stage, conf, index, posres=posres)
         try:
             proc = subprocess.run(command, cwd=tmp, capture_output=True, text=True,
                                   timeout=timeout, check=False)

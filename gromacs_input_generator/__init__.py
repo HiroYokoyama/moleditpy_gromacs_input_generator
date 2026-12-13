@@ -4,13 +4,14 @@ Writes conf.gro, topol.top + .itp files, EM/NVT/NPT/production .mdp files,
 an index file and run.sh/run.bat from the current molecule.
 """
 
+import copy
 import logging
 import os
 
 _log = logging.getLogger(__name__)
 
 PLUGIN_NAME = "GROMACS Input Generator"
-PLUGIN_VERSION = "0.2.1"
+PLUGIN_VERSION = "0.2.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Write GROMACS inputs (.gro with triclinic boxes, .top/.itp from a moleditpy-mdff "
@@ -27,7 +28,7 @@ PLUGIN_LICENSE = "LGPL-3.0-or-later"
 SETTINGS_FILE = os.path.join(os.path.dirname(__file__), "settings.json")
 WINDOW_ID = "gromacs_input_generator_dialog"
 
-from .writer import default_settings
+from .writer import default_settings, merge_settings
 
 _context = None
 _dialog_opened = False
@@ -138,7 +139,7 @@ def initialize(context):
         if remembered_cell:
             state["cell"] = dict(remembered_cell)
         if _dialog_opened:
-            state["settings"] = dict(current_settings)
+            state["settings"] = copy.deepcopy(current_settings)
         return state
 
     def load_state(data):
@@ -146,7 +147,9 @@ def initialize(context):
             return
         saved = data.get("settings")
         if isinstance(saved, dict):
-            current_settings.update(saved)
+            merged = merge_settings(get_default_settings(), saved)
+            current_settings.clear()
+            current_settings.update(merged)
             dlg = context.get_window(WINDOW_ID)
             if dlg is not None:
                 try:

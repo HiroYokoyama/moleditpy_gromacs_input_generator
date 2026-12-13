@@ -86,10 +86,10 @@ def test_check_settings():
     s["rvdw"] = 1.2
     assert any("rcoulomb and rvdw" in p for p in mdp.check_settings(s))
     s["constraints"] = "none"
-    s["dt"] = 0.002
+    s["dt"] = 0.001
     s["rvdw"] = 1.0
     assert mdp.check_settings(s) == []
-    s["dt"] = 0.003
+    s["dt"] = 0.002
     assert any("h-bonds" in p for p in mdp.check_settings(s))
     s["dt"] = 0.005
     assert any("4 fs" in p for p in mdp.check_settings(s))

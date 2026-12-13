@@ -152,22 +152,35 @@ def find_fragments(model: SystemModel) -> list[Fragment]:
         if ri != rj:
             parent[max(ri, rj)] = min(ri, rj)
     groups: dict[int, list[int]] = {}
+    groups: dict[int, list[int]] = {}
     for i in range(n):
         groups.setdefault(find(i), []).append(i)
-    fragments = [Fragment(atoms=sorted(members)) for members in groups.values()]
+    frag_bonds: dict[int, list[tuple[int, int]]] = {}
+    for i, j in model.bonds:
+        root = find(i)
+        if root == find(j):
+            frag_bonds.setdefault(root, []).append((i, j))
+    fragments = []
+    for root, members in groups.items():
+        frag = Fragment(atoms=sorted(members))
+        bonds = frag_bonds.get(root, ())
+        frag.kind = classify(model, frag, bonds=bonds)
+        frag.signature = signature(model, frag, bonds=bonds)
+        fragments.append(frag)
     fragments.sort(key=lambda f: f.atoms[0])
-    for fragment in fragments:
-        fragment.kind = classify(model, fragment)
-        fragment.signature = signature(model, fragment)
     return fragments
 
 
-def classify(model: SystemModel, fragment: Fragment) -> str:
+def classify(model: SystemModel, fragment: Fragment, bonds: Sequence[tuple[int, int]] | None = None) -> str:
     atoms = [model.atoms[i] for i in fragment.atoms]
     elements = sorted(a.element for a in atoms)
     resnames = {a.resname.strip().upper() for a in atoms if a.resname.strip()}
     if elements == ["H", "H", "O"]:
-        bonded = {frozenset(b) for b in model.bonds if b[0] in fragment.atoms}
+        if bonds is None:
+            members = set(fragment.atoms)
+            bonded = {frozenset(b) for b in model.bonds if b[0] in members}
+        else:
+            bonded = {frozenset(b) for b in bonds}
         oxygen = next(i for i in fragment.atoms if model.atoms[i].element == "O")
         hydrogens = [i for i in fragment.atoms if model.atoms[i].element == "H"]
         if all(frozenset((oxygen, h)) in bonded for h in hydrogens):
@@ -184,23 +197,22 @@ def classify(model: SystemModel, fragment: Fragment) -> str:
     return "other"
 
 
-def signature(model: SystemModel, fragment: Fragment) -> tuple:
+def signature(model: SystemModel, fragment: Fragment, bonds: Sequence[tuple[int, int]] | None = None) -> tuple:
     """Identity of a fragment for counting copies: elements in order, local
     bond graph, residue names and formal charges.  Two fragments with the same
     signature can share one [ moleculetype ]."""
     local = {atom: k for k, atom in enumerate(fragment.atoms)}
-    members = set(fragment.atoms)
     elements = tuple(model.atoms[i].element for i in fragment.atoms)
     charges = tuple(model.atoms[i].formal_charge for i in fragment.atoms)
     resnames = tuple(model.atoms[i].resname.strip() for i in fragment.atoms)
-    bonds = tuple(
-        sorted(
-            (local[i], local[j])
-            for i, j in model.bonds
-            if i in members and j in members
+    if bonds is None:
+        members = set(fragment.atoms)
+        local_bonds = tuple(
+            sorted((local[i], local[j]) for i, j in model.bonds if i in members and j in members)
         )
-    )
-    return (elements, bonds, charges, resnames)
+    else:
+        local_bonds = tuple(sorted((local[i], local[j]) for i, j in bonds))
+    return (elements, local_bonds, charges, resnames)
 
 
 def water_order(model: SystemModel, fragment: Fragment) -> list[int]:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 STAGES = ("em", "nvt", "npt", "md")
 STAGE_TITLES = {
     "em": "Energy minimisation",
@@ -11,7 +13,7 @@ STAGE_TITLES = {
 }
 
 THERMOSTATS = ("V-rescale", "Nose-Hoover", "Berendsen")
-BAROSTATS = ("C-rescale", "Parrinello-Rahman", "Berendsen")
+BAROSTATS = ("C-rescale", "Parrinello-Rahman", "Berendsen", "no")
 CONSTRAINTS = ("h-bonds", "none", "all-bonds", "h-angles")
 EM_INTEGRATORS = ("steep", "cg", "l-bfgs")
 MD_INTEGRATORS = ("md", "sd")
@@ -75,8 +77,11 @@ def _rows(rows: list[tuple[str, object, str]]) -> list[str]:
 
 
 def _tc_groups(settings: dict, groups_present: dict[str, bool]) -> tuple[str, int]:
-    if settings.get("tc_grps_split") and groups_present.get("Water_and_ions") and groups_present.get("non-Water"):
-        return "Water_and_ions non-Water", 2
+    if settings.get("tc_grps_split") and groups_present.get("Water_and_ions"):
+        if groups_present.get("non-Water_and_ions"):
+            return "Water_and_ions non-Water_and_ions", 2
+        if groups_present.get("non-Water") and not groups_present.get("Ion"):
+            return "Water_and_ions non-Water", 2
     return "System", 1
 
 
@@ -116,6 +121,8 @@ def stage_mdp(stage: str, settings: dict, groups_present=None, header: str = "",
     if header:
         lines += [f"; {h}" for h in header.splitlines()]
     if stage == "em":
+        if s["em_integrator"] in ("cg", "l-bfgs"):
+            rows.append(("define", "-DFLEXIBLE", "rigid water/SETTLE is incompatible with cg/l-bfgs"))
         rows += [
             ("integrator", s["em_integrator"], ""),
             ("nsteps", int(s["em_steps"]), "maximum number of minimisation steps"),
@@ -138,12 +145,14 @@ def stage_mdp(stage: str, settings: dict, groups_present=None, header: str = "",
         ]
         if s.get("posres") and stage in ("nvt", "npt"):
             rows.insert(0, ("define", "-DPOSRES", "position restraints from posre.itp"))
+        nstenergy = int(s["nstenergy"])
+        nstcalcenergy = math.gcd(nstenergy, 100) if nstenergy > 0 else 100
         rows += [
             ("; Output", None, ""),
             ("nstxout-compressed", int(s["nstxout_compressed"]), "xtc frames"),
-            ("nstenergy", int(s["nstenergy"]), ""),
+            ("nstenergy", nstenergy, ""),
             ("nstlog", int(s["nstlog"]), ""),
-            ("nstcalcenergy", 100, ""),
+            ("nstcalcenergy", nstcalcenergy, ""),
         ]
         rows += _nonbonded(s)
         rows += [
@@ -162,7 +171,7 @@ def stage_mdp(stage: str, settings: dict, groups_present=None, header: str = "",
                      ("tau-t", " ".join([f"{float(s['tau_t']):g}"] * ngroups), "ps"),
                      ("ref-t", " ".join([f"{float(s['temperature']):g}"] * ngroups), "K")]
         rows.append(("; Pressure coupling", None, ""))
-        if stage == "nvt":
+        if stage == "nvt" or s["barostat"] == "no":
             rows.append(("pcoupl", "no", "constant volume"))
         else:
             barostat = s["barostat"]
@@ -224,7 +233,18 @@ def check_settings(settings: dict, min_box_width_nm: float = 0.0) -> list[str]:
         )
     if settings["coulombtype"] == "PME" and abs(float(settings["rcoulomb"]) - float(settings["rvdw"])) > 1e-9:
         problems.append("With the Verlet scheme and PME, rcoulomb and rvdw should be equal.")
-    if float(settings["dt"]) > 0.0021 and settings["constraints"] == "none":
+    if settings["coulombtype"] == "Cut-off":
+        problems.append("Plain Cut-off electrostatics with Verlet triggers a grompp warning; prefer PME or Reaction-Field.")
+    if settings.get("thermostat") == "Berendsen" and settings.get("md_integrator") != "sd":
+        problems.append("Berendsen thermostat does not sample the canonical ensemble and triggers a grompp warning; prefer V-rescale.")
+    if settings.get("barostat") == "Berendsen":
+        problems.append("Berendsen barostat is deprecated and triggers a grompp warning; prefer C-rescale or Parrinello-Rahman.")
+    if settings.get("thermostat") == "Nose-Hoover" and settings.get("md_integrator") != "sd":
+        dt = float(settings["dt"])
+        tau_t = float(settings["tau_t"])
+        if dt > 0 and tau_t < 10.0 * dt * 10:
+            problems.append("Nose-Hoover with small tau_t (< 10 * nstlist * dt) may trigger a grompp warning; increase tau_t or use V-rescale.")
+    if float(settings["dt"]) > 0.0011 and settings["constraints"] == "none":
         problems.append("A 2 fs time step needs constraints = h-bonds (or a smaller dt).")
     if float(settings["dt"]) > 0.0041:
         problems.append("Time steps above 4 fs are unstable without hydrogen mass repartitioning.")

@@ -12,7 +12,10 @@ the `moleditpy-mdff` JSON force-field format described in README.md.
 
 Modules: `system_model.py` (plain-data view of the host molecule), `md_cell.py` (box
 handling), `mdff.py` (reader), `topology.py` (type assignment, .top/.itp), `mdp.py`,
-`run_scripts.py`, `writer.py` (bundle), `gmx_check.py`, `main_dialog.py`, `__init__.py`.
+`run_scripts.py`, `writer.py` (bundle), `gmx_check.py`, `ff_tables.py` (built-in water
+models and the ions tied to each, copied digit for digit from OpenMM's Amber14
+files), `wheel_guard.py` (the mouse wheel scrolls the form instead of changing an
+unfocused field), `main_dialog.py`, `__init__.py`.
 
 ## Shared modules: do NOT edit them here
 

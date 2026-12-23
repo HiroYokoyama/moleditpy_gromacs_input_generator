@@ -15,9 +15,15 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from .cell_model import cell_vectors, lattice_parameters
+from .cell_model import cell_from_viewer_structure, cell_vectors, lattice_parameters
 
 CELL_PROPERTY = "moleditpy_cell"
+
+#: Shown when the box is that of a crystal the CIF Viewer could not expand.
+INCOMPLETE_CRYSTAL = (
+    "The CIF Viewer holds only the asymmetric unit of this crystal. If the atoms were taken "
+    "from it, atoms are missing from the cell."
+)
 
 
 class CellError(ValueError):
@@ -93,6 +99,16 @@ def read_cell_property(mol) -> dict | None:
         raise
     except (AttributeError, RuntimeError):  # pragma: no cover - RDKit-like guard
         return None
+
+
+def viewer_shows_part(structure) -> bool:
+    """True when the CIF Viewer holds only the asymmetric unit of a crystal."""
+    if not getattr(structure, "is_asymmetric_unit_only", False):
+        return False
+    try:
+        return bool(cell_from_viewer_structure(structure, expand_asymmetric=False).incomplete)
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def box_from_lengths(lengths: Sequence[float], angles: Sequence[float] = (90.0, 90.0, 90.0)):

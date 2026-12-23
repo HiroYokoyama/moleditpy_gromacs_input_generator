@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 STAGES = ("em", "nvt", "npt", "md")
 STAGE_TITLES = {
@@ -37,6 +38,7 @@ def default_mdp_settings() -> dict:
         "md_integrator": "md",
         "thermostat": "V-rescale",
         "tau_t": 0.1,
+        "tau_t_sd": 1.0,
         "barostat": "C-rescale",
         "tau_p": 2.0,
         "pcoupltype": "isotropic",
@@ -104,6 +106,48 @@ def _nonbonded(settings: dict) -> list[tuple[str, object, str]]:
     return rows
 
 
+def stage_barostat(stage: str, settings: dict) -> str:
+    """The barostat one MD stage really uses."""
+    barostat = settings["barostat"]
+    if stage == "nvt" or barostat == "no":
+        return "no"
+    # C-rescale has no anisotropic coupling, so that type keeps Parrinello-Rahman.
+    if stage == "npt" and barostat == "Parrinello-Rahman" and settings["pcoupltype"] != "anisotropic":
+        return "C-rescale"
+    return barostat
+
+
+def _key(text: str) -> str:
+    """An .mdp key as grompp compares it: case, '-' and '_' do not matter."""
+    return re.sub(r"[-_]", "", text).strip().lower()
+
+
+def _merge_extra(lines: list[str], extra: str) -> list[str]:
+    """Add the user's lines; a key written above is replaced, because grompp refuses it twice."""
+    given = {_key(line.partition("=")[0]) for line in _settings_lines(extra)}
+    kept, defines = [], ""
+    for line in lines:
+        key = _key(line.partition("=")[0]) if line in _settings_lines(line) else ""
+        if key and key in given:
+            if key == "define":
+                defines = line.partition("=")[2].partition(";")[0].strip()
+            continue
+        kept.append(line)
+    added = []
+    for line in extra.splitlines():
+        if defines and _settings_lines(line) and _key(line.partition("=")[0]) == "define":
+            name, _, value = line.partition("=")
+            missing = [flag for flag in defines.split() if flag not in value.partition(";")[0].split()]
+            line = f"{name.rstrip()} = {' '.join([*missing, value.strip()])}"
+        added.append(line)
+    return [*kept, "", "; User additions", *added]
+
+
+def _settings_lines(text: str) -> list[str]:
+    """The ``key = value`` lines of an .mdp text."""
+    return [line for line in text.splitlines() if "=" in line.partition(";")[0]]
+
+
 def stage_mdp(stage: str, settings: dict, groups_present=None, header: str = "",
               first_dynamics: bool | None = None) -> str:
     """Text of one .mdp file.
@@ -164,19 +208,18 @@ def stage_mdp(stage: str, settings: dict, groups_present=None, header: str = "",
             ("; Temperature coupling", None, ""),
         ]
         if integrator == "sd":
-            rows += [("tc-grps", tc, ""), ("tau-t", " ".join(["1.0"] * ngroups), "ps, sd friction"),
+            rows += [("tc-grps", tc, ""), ("tau-t", " ".join([f"{float(s['tau_t_sd']):g}"] * ngroups), "ps, sd friction"),
                      ("ref-t", " ".join([f"{float(s['temperature']):g}"] * ngroups), "K")]
         else:
             rows += [("tcoupl", s["thermostat"], ""), ("tc-grps", tc, ""),
                      ("tau-t", " ".join([f"{float(s['tau_t']):g}"] * ngroups), "ps"),
                      ("ref-t", " ".join([f"{float(s['temperature']):g}"] * ngroups), "K")]
         rows.append(("; Pressure coupling", None, ""))
-        if stage == "nvt" or s["barostat"] == "no":
+        barostat = stage_barostat(stage, s)
+        if barostat == "no":
             rows.append(("pcoupl", "no", "constant volume"))
         else:
-            barostat = s["barostat"]
-            if stage == "npt" and barostat == "Parrinello-Rahman":
-                barostat = "C-rescale"
+            if barostat != s["barostat"]:
                 rows.append(("; Parrinello-Rahman is unstable far from equilibrium; C-rescale used here", None, ""))
             rows += [
                 ("pcoupl", barostat, ""),
@@ -197,7 +240,7 @@ def stage_mdp(stage: str, settings: dict, groups_present=None, header: str = "",
     lines += _rows([r for r in rows])
     extra = (s.get("extra") or {}).get(stage, "").strip()
     if extra:
-        lines += ["", "; User additions", extra]
+        lines = _merge_extra(lines, extra)
     return "\n".join(lines) + "\n"
 
 
@@ -222,13 +265,44 @@ def enabled_stages(settings: dict) -> list[str]:
     return [stage for stage in STAGES if flags.get(stage, True)]
 
 
+def setting_errors(settings: dict) -> list[str]:
+    """Combinations no GROMACS version runs."""
+    coupled = [s for s in enabled_stages(settings) if s != "em" and stage_barostat(s, settings) == "C-rescale"]
+    if coupled and settings["pcoupltype"] == "anisotropic":
+        return [
+            (
+                "C-rescale has no anisotropic pressure coupling in GROMACS; choose the "
+                "Parrinello-Rahman barostat, or isotropic or semiisotropic coupling."
+            )
+        ]
+    return []
+
+
+def grompp_warnings(settings: dict, net_charge: float = 0.0) -> list[str]:
+    """Settings that work but that grompp warns about, so ``-maxwarn 0`` stops the run script."""
+    dynamics = [s for s in enabled_stages(settings) if s != "em"]
+    found = []
+    if net_charge and settings["coulombtype"] == "PME":
+        found.append("a net charge with PME (a uniform background neutralises it)")
+    if dynamics and settings["thermostat"] == "Berendsen" and settings["md_integrator"] != "sd":
+        found.append("the Berendsen thermostat")
+    if any(stage_barostat(s, settings) == "Berendsen" for s in dynamics):
+        found.append("the Berendsen barostat")
+    if dynamics and stage_barostat(dynamics[0], settings) == "Parrinello-Rahman":
+        found.append("Parrinello-Rahman in the first MD stage, where velocities are generated")
+    return found
+
+
 def check_settings(settings: dict, min_box_width_nm: float = 0.0) -> list[str]:
     """Problems grompp would complain about, found early."""
     problems = []
     cutoff = max(float(settings["rcoulomb"]), float(settings["rvdw"]))
-    if min_box_width_nm and cutoff * 2.0 > min_box_width_nm:
+    # grompp adds 5 % to the pair list of a minimisation.
+    reach = cutoff * 1.05 if "em" in enabled_stages(settings) else cutoff
+    if min_box_width_nm and reach * 2.0 >= min_box_width_nm:
+        extra = f", {reach:g} nm with the list buffer of the minimisation" if reach > cutoff else ""
         problems.append(
-            f"The cut-off ({cutoff:g} nm) is more than half the smallest box width "
+            f"The cut-off ({cutoff:g} nm{extra}) is more than half the smallest box width "
             f"({min_box_width_nm:.3f} nm); grompp will refuse it. Enlarge the box or reduce the cut-off."
         )
     if settings["coulombtype"] == "PME" and abs(float(settings["rcoulomb"]) - float(settings["rvdw"])) > 1e-9:

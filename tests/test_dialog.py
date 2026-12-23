@@ -95,6 +95,20 @@ def test_mdff_file_is_used(dialog):
     dialog.mdff_edit.setText(EXAMPLE + ".missing")
     dialog.update_preview()
     assert "not found" in dialog.messages.toPlainText()
+    assert not dialog.save_btn.isEnabled()  # not silently replaced by the built-in tables
+    dialog.mdff_edit.setText("")
+    dialog.update_preview()
+    assert dialog.save_btn.isEnabled()
+
+
+def test_sd_and_restraint_fields(dialog):
+    settings = dialog.read_settings()
+    settings["mdp"].update(md_integrator="sd", tau_t_sd=2.0, posres=True)
+    settings["posres_types"] = "ETH"
+    dialog.apply_settings(settings)
+    assert dialog.read_settings() == settings
+    assert dialog.tau_t_sd_spin.isEnabled() and not dialog.tau_t_spin.isEnabled()
+    assert dialog.posres_types_edit.isEnabled()
 
 
 def test_cell_property_and_remembered_cell(dialog):

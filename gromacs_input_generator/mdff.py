@@ -211,6 +211,25 @@ def load_mdff(path: str) -> dict:
     return parse_mdff(data)
 
 
+def infer_system(doc: dict, natoms: int) -> dict:
+    """``doc`` with a system list; without one, copies of a single type must fill the molecule."""
+    if doc["system"]:
+        return doc
+    if len(doc["molecule_types"]) != 1:
+        raise MdffError(
+            "The force-field file has several molecule types but no 'system' list, so the "
+            "order of the molecules is unknown."
+        )
+    mt = doc["molecule_types"][0]
+    size = len(mt["atoms"])
+    if not natoms or natoms % size:
+        raise MdffError(
+            f"The force-field file has no 'system' list, and {natoms} atoms are not a whole "
+            f"number of {mt['name']} molecules ({size} atoms each)."
+        )
+    return {**doc, "system": [{"type": mt["name"], "count": natoms // size, "atom_offset": 0}]}
+
+
 def coverage(doc: dict, natoms: int) -> tuple[list[tuple[int, int, str]], list[str]]:
     """Atom spans the document covers: [(start, end_exclusive, type)], warnings."""
     spans = []
@@ -243,6 +262,41 @@ def element_mismatches(doc: dict, spans, elements) -> list[str]:
                 )
                 if len(problems) >= 10:
                     return problems
+    return problems
+
+
+def bond_mismatches(doc: dict, spans, bonds) -> list[str]:
+    """Compare mdff bonds with the host bonds, which tells isomers and atom orders apart."""
+    owner = {}
+    for index, (start, end, _name) in enumerate(spans):
+        for atom in range(start, end):
+            owner[atom] = index
+    host: dict[int, set] = {}
+    for i, j in bonds:
+        index = owner.get(i)
+        if index is not None and index == owner.get(j):
+            start = spans[index][0]
+            host.setdefault(index, set()).add(frozenset((i - start, j - start)))
+    pairs = {
+        name: [{frozenset((e["i"], e["j"])) for e in mt[key]} for key in ("bonds", "constraints")]
+        for name, mt in doc["types_by_name"].items()
+    }
+    problems = []
+    for index, (start, end, type_name) in enumerate(spans):
+        want, fixed = pairs[type_name]
+        have = host.get(index)
+        if not want or not have:
+            continue  # nothing to compare
+        wrong = sorted(sorted(pair) for pair in (want - have) | (have - want - fixed))
+        if wrong:
+            first = ", ".join(str(start + k + 1) for k in wrong[0])
+            problems.append(
+                f"The bonds of {type_name} in the force-field file are not those of the molecule "
+                f"at atoms {start + 1}-{end} (first difference: atoms {first}); the file belongs "
+                "to an isomer or to another atom order."
+            )
+            if len(problems) >= 10:
+                break
     return problems
 
 

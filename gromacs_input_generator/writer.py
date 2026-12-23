@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from . import md_cell, mdp, run_scripts
 from .ff_tables import PROTEIN_RESIDUE_NAMES
-from .topology import Topology, build_topology, itp_filename, write_itp, write_top
+from .topology import (
+    NEUTRAL_TOLERANCE,
+    Topology,
+    build_topology,
+    itp_filename,
+    write_itp,
+    write_top,
+)
 
 POSRES_FORCE = 1000.0  # kJ/mol/nm^2
+POSRES_MAX_COPIES = 10  # a type with more copies is taken for a solvent
 
 
 def default_settings() -> dict:
@@ -26,6 +35,7 @@ def default_settings() -> dict:
         "angles": [90.0, 90.0, 90.0],
         "write_index": True,
         "write_scripts": True,
+        "posres_types": "",  # names to restrain; empty: types with few copies
         "mdp": mdp.default_mdp_settings(),
     }
 
@@ -41,6 +51,11 @@ def merge_settings(base: dict, update: dict) -> dict:
         else:
             result[key] = value
     return result
+
+
+def safe_basename(name: str) -> str:
+    """A file name that needs no quoting in run.sh and run.bat."""
+    return re.sub(r"[^A-Za-z0-9_.+-]+", "_", (name or "").strip()).strip("._-") or "conf"
 
 
 @dataclass
@@ -183,6 +198,33 @@ def write_posre(mt) -> str:
     return "\n".join(lines) + "\n"
 
 
+def restrained_types(topo: Topology, names: str = "") -> tuple[list[str], list[str]]:
+    """Molecule types whose heavy atoms are restrained, and messages about the choice."""
+    counts: dict[str, int] = {}
+    for block in topo.blocks:
+        counts[block.moltype] = counts.get(block.moltype, 0) + 1
+    possible = [name for name in counts if topo.moltypes[name].source == "mdff"
+                and topo.moltypes[name].settles is None and topo.moltypes[name].size > 1]
+    wanted = [name for name in re.split(r"[\s,;]+", names or "") if name]
+    unknown = [name for name in wanted if name not in possible]
+    chosen = [name for name in possible
+              if (name in wanted if wanted else counts[name] <= POSRES_MAX_COPIES)]
+    messages = []
+    if unknown:
+        messages.append("Position restraints: no parameterised molecule type named "
+                        + ", ".join(unknown) + ".")
+
+    def listing(group):
+        return ", ".join(f"{name} ({counts[name]})" for name in group) or "none"
+
+    free = [name for name in possible if name not in chosen]
+    text = f"Position restraints on (copies): {listing(chosen)}"
+    if free:
+        text += f"; not restrained: {listing(free)}"
+    messages.append(text + ".")
+    return chosen, messages
+
+
 # --------------------------------------------------------------------------
 # bundle
 # --------------------------------------------------------------------------
@@ -200,6 +242,7 @@ def build_bundle(model, settings: dict, mdff_doc=None, cell_prop=None, cif_latti
         return Bundle(files={}, errors=[str(exc)])
 
     topo = build_topology(model, mdff_doc, settings["water_model"])
+    errors.extend(topo.errors)
     warnings = list(topo.warnings)
     warnings.insert(0, f"Box: {box.source}; {md_cell.describe(gmx_box)}")
     if cell_prop and cell_prop.get("pbc") and list(cell_prop["pbc"]) != [True, True, True]:
@@ -212,20 +255,24 @@ def build_bundle(model, settings: dict, mdff_doc=None, cell_prop=None, cif_latti
         warnings.append(md_cell.INCOMPLETE_CRYSTAL)
     if model.deuterium:
         warnings.append(
-            f"{model.deuterium} deuterium atom(s) are written as H with the mass of ordinary "
-            "hydrogen, unless the force-field file gives another; set 2.014 in the .itp yourself."
+            f"{model.deuterium} deuterium atom(s) are written as H with the mass of deuterium; "
+            "atoms of a force-field file keep the mass given there."
         )
 
-    base = (settings.get("basename") or "conf").strip() or "conf"
-    conf = f"{base}.gro"
+    conf = f"{safe_basename(settings.get('basename'))}.gro"
     files[conf] = write_gro(topo, coords, gmx_box, settings.get("title", ""))
 
     mdp_settings = settings["mdp"]
-    posres = bool(mdp_settings.get("posres"))
+    restrained: list[str] = []
+    if mdp_settings.get("posres"):
+        restrained, messages = restrained_types(topo, settings.get("posres_types", ""))
+        warnings.extend(messages)
+    posres = bool(restrained)
+    mdp_settings = {**mdp_settings, "posres": posres}
     files["topol.top"] = write_top(topo, settings.get("title", ""), header)
     for name, mt in topo.moltypes.items():
         text = write_itp(mt, topo.gen_pairs)
-        if posres and mt.source == "mdff" and mt.settles is None and mt.size > 1:
+        if name in restrained:
             posre_name = f"posre_{itp_filename(name)}"
             files[posre_name] = write_posre(mt)
             text += f'\n#ifdef POSRES\n#include "{posre_name}"\n#endif\n'
@@ -254,6 +301,14 @@ def build_bundle(model, settings: dict, mdff_doc=None, cell_prop=None, cif_latti
     width_nm = md_cell.minimum_box_width(gmx_box) / 10.0
     if stages:
         warnings.extend(mdp.check_settings(mdp_settings, width_nm))
+        errors.extend(mdp.setting_errors(mdp_settings))
+        net = 0.0 if topo.has_todo or abs(topo.total_charge) <= NEUTRAL_TOLERANCE else topo.total_charge
+        stops = mdp.grompp_warnings(mdp_settings, net)
+        if stops:
+            warnings.append(
+                f"grompp stops at a warning, so run.sh and run.bat will not run past: {'; '.join(stops)}. "
+                f"Change this, or run the script with MAXWARN={len(stops)} to accept it."
+            )
     return Bundle(files=files, warnings=warnings, errors=errors, topology=topo, box=gmx_box)
 
 

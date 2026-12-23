@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from helpers import assemble, example_mdff_path, example_system, ion, water
+from helpers import assemble, ethanol, example_mdff_path, example_system, ion, water
 
 from gromacs_input_generator import md_cell, mdff, writer
 
@@ -129,6 +129,38 @@ def test_posres_files_for_parameterised_solutes():
     posre = bundle.files["posre_ETH.itp"]
     assert posre.count("1000.0") == 9  # 3 heavy atoms x 3 force constants
     assert "-r em.gro" in bundle.files["run.sh"]
+
+
+def test_posres_leaves_a_solvent_free():
+    elements, _xyz, bonds = ethanol()
+    raw = {"format": "moleditpy-mdff", "version": 1,
+           "molecule_types": [{"name": "ETH", "bonds": [{"i": i, "j": j, "r0": 0.1, "k": 1.0} for i, j in bonds],
+                               "atoms": [{"element": e, "mass": 12.0} for e in elements]}]}
+    doc = mdff.parse_mdff(raw)
+    model = assemble([ethanol((8.0 * k, 0, 0)) for k in range(11)])
+    bundle = writer.build_bundle(model, {"mdp": {"posres": True}}, doc)
+    assert "posre_ETH.itp" not in bundle.files and "-DPOSRES" not in bundle.files["nvt.mdp"]
+    assert any("not restrained: ETH (11)" in w for w in bundle.warnings)
+    bundle = writer.build_bundle(model, {"posres_types": "ETH, XYZ", "mdp": {"posres": True}}, doc)
+    assert "posre_ETH.itp" in bundle.files and "-DPOSRES" in bundle.files["nvt.mdp"]
+    assert any("named XYZ" in w for w in bundle.warnings)
+
+
+def test_wrong_force_field_file_and_unsupported_barostat_are_errors():
+    doc = mdff.load_mdff(example_mdff_path("water.mdff.json"))
+    assert not writer.build_bundle(example_system(), {}, doc).ok
+    assert not writer.build_bundle(example_system(), {"mdp": {"pcoupltype": "anisotropic"}}).ok
+
+
+def test_net_charge_says_that_the_script_stops():
+    bundle = writer.build_bundle(assemble([ion("Na", (0, 0, 0))], [1]), {})
+    assert any("MAXWARN=1" in w and "net charge" in w for w in bundle.warnings)
+
+
+def test_coordinate_file_name_needs_no_quotes():
+    bundle = writer.build_bundle(assemble([water()]), {"basename": " my box (1)"})
+    assert "my_box_1.gro" in bundle.files and "-c my_box_1.gro" in bundle.files["run.sh"]
+    assert writer.safe_basename("../..") == "conf"
 
 
 def test_save_bundle(tmp_path):

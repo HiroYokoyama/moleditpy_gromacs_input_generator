@@ -20,6 +20,8 @@ from .ff_tables import (
     WATER_RESIDUE_NAMES,
 )
 
+DEUTERIUM_MASS = 2.014
+
 
 @dataclass
 class Atom:
@@ -29,10 +31,11 @@ class Atom:
     resname: str = ""
     resnum: int = 0
     formal_charge: int = 0
+    isotope_mass: float = 0.0  # amu, 0 for the natural element
 
     @property
     def mass(self) -> float:
-        return atomic_mass(self.element)
+        return self.isotope_mass or atomic_mass(self.element)
 
 
 @dataclass
@@ -55,6 +58,7 @@ class SystemModel:
     fragments: list[Fragment] = field(default_factory=list)
     has_residue_info: bool = False
     deuterium: int = 0  # atoms written as H
+    bonds_guessed: bool = False  # from distances, the molecule had none
 
     @property
     def coords(self) -> np.ndarray:
@@ -85,6 +89,7 @@ def build_system(
     resnums: Sequence[int] | None = None,
     formal_charges: Sequence[int] | None = None,
     infer_bonds: bool = False,
+    isotope_masses: Sequence[float] | None = None,
 ) -> SystemModel:
     """Make a :class:`SystemModel` and detect its fragments."""
     coords = np.asarray(coords, dtype=float).reshape(-1, 3)
@@ -100,15 +105,18 @@ def build_system(
                 resname=(resnames[i] if resnames else "") or "",
                 resnum=int(resnums[i]) if resnums else 0,
                 formal_charge=int(formal_charges[i]) if formal_charges else 0,
+                isotope_mass=float(isotope_masses[i]) if isotope_masses else 0.0,
             )
         )
     bond_list = sorted({(min(i, j), max(i, j)) for i, j in bonds if i != j})
-    if infer_bonds and not bond_list:
+    guessed = infer_bonds and not bond_list
+    if guessed:
         bond_list = guess_bonds(atoms)
     model = SystemModel(
         atoms=atoms,
         bonds=bond_list,
         has_residue_info=bool(resnames) and any(r.strip() for r in resnames),
+        bonds_guessed=guessed,
     )
     model.fragments = find_fragments(model)
     return model
@@ -200,12 +208,13 @@ def classify(model: SystemModel, fragment: Fragment, bonds: Sequence[tuple[int, 
 
 def signature(model: SystemModel, fragment: Fragment, bonds: Sequence[tuple[int, int]] | None = None) -> tuple:
     """Identity of a fragment for counting copies: elements in order, local
-    bond graph, residue names and formal charges.  Two fragments with the same
+    bond graph, residue names, formal charges and isotopes.  Two fragments with the same
     signature can share one [ moleculetype ]."""
     local = {atom: k for k, atom in enumerate(fragment.atoms)}
     elements = tuple(model.atoms[i].element for i in fragment.atoms)
     charges = tuple(model.atoms[i].formal_charge for i in fragment.atoms)
     resnames = tuple(model.atoms[i].resname.strip() for i in fragment.atoms)
+    isotopes = tuple(model.atoms[i].isotope_mass for i in fragment.atoms)
     if bonds is None:
         members = set(fragment.atoms)
         local_bonds = tuple(
@@ -213,7 +222,7 @@ def signature(model: SystemModel, fragment: Fragment, bonds: Sequence[tuple[int,
         )
     else:
         local_bonds = tuple(sorted((local[i], local[j]) for i, j in bonds))
-    return (elements, local_bonds, charges, resnames)
+    return (elements, local_bonds, charges, resnames, isotopes)
 
 
 def water_order(model: SystemModel, fragment: Fragment) -> list[int]:
@@ -244,16 +253,20 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
         raise ValueError("The molecule has no 3D coordinates. Generate 3D first.")
     conf = mol.GetConformer()
     elements, coords, names, resnames, resnums, charges = [], [], [], [], [], []
+    isotope_masses = []
     has_info = False
     deuterium = 0
     for atom in mol.GetAtoms():
         idx = atom.GetIdx()
         symbol = atom.GetSymbol()
+        isotope_mass = float(atom.GetMass()) if atom.GetIsotope() else 0.0
         if atom.HasProp("custom_symbol"):
             custom = atom.GetProp("custom_symbol").strip()
             if custom and custom[:2].isalpha():
                 symbol = normalize_symbol(custom)
-                deuterium += custom == "D"
+                if custom == "D":
+                    deuterium += 1
+                    isotope_mass = DEUTERIUM_MASS
         deuterium += atom.GetAtomicNum() == 1 and atom.GetIsotope() == 2
         if atom.GetAtomicNum() == 0:
             raise ValueError(
@@ -261,6 +274,7 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
             )
         pos = conf.GetAtomPosition(idx)
         elements.append(symbol)
+        isotope_masses.append(isotope_mass)
         coords.append((pos.x, pos.y, pos.z))
         charges.append(atom.GetFormalCharge())
         info = atom.GetPDBResidueInfo() if hasattr(atom, "GetPDBResidueInfo") else None
@@ -283,6 +297,7 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
         resnums=resnums if has_info else None,
         formal_charges=charges,
         infer_bonds=infer_bonds,
+        isotope_masses=isotope_masses,
     )
     model.deuterium = deuterium
     return model

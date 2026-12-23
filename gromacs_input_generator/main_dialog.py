@@ -48,7 +48,13 @@ from . import (
 from .mdff import MdffError, load_mdff
 from .system_model import from_rdkit, molecule_stamp
 from .wheel_guard import install_wheel_guard
-from .writer import build_bundle, default_settings, merge_settings, save_bundle
+from .writer import (
+    POSRES_MAX_COPIES,
+    build_bundle,
+    default_settings,
+    merge_settings,
+    save_bundle,
+)
 
 PREVIEW_LINE_LIMIT = 3000
 
@@ -324,6 +330,7 @@ class GromacsInputDialog(QDialog):
         self.constraints_combo = _combo(mdp.CONSTRAINTS)
         self.thermostat_combo = _combo(mdp.THERMOSTATS)
         self.tau_t_spin = _dspin(0.001, 100.0, 3, 0.1, " ps")
+        self.tau_t_sd_spin = _dspin(0.001, 100.0, 3, 0.1, " ps")
         self.barostat_combo = _combo(mdp.BAROSTATS)
         self.tau_p_spin = _dspin(0.01, 100.0, 3, 0.5, " ps")
         self.pcoupltype_combo = _combo(mdp.PCOUPLTYPES)
@@ -334,9 +341,15 @@ class GromacsInputDialog(QDialog):
         self.dispcorr_check = QCheckBox("Dispersion correction (EnerPres)")
         self.tcsplit_check = QCheckBox("Separate thermostat groups (Water_and_ions / non-Water)")
         self.posres_check = QCheckBox("Restrain solute heavy atoms in NVT/NPT (-DPOSRES)")
+        self.posres_types_edit = QLineEdit()
+        self.posres_types_edit.setPlaceholderText(
+            f"automatic: types with at most {POSRES_MAX_COPIES} copies")
+        self.posres_types_edit.setToolTip(
+            "Names of the molecule types to restrain, separated by commas (see the System tab).")
         for label, w in (("Temperature:", self.temp_spin), ("Pressure:", self.pressure_spin),
                          ("Time step:", self.dt_spin), ("Constraints:", self.constraints_combo),
                          ("Thermostat:", self.thermostat_combo), ("tau-t:", self.tau_t_spin),
+                         ("tau-t (sd integrator):", self.tau_t_sd_spin),
                          ("Barostat:", self.barostat_combo), ("tau-p:", self.tau_p_spin),
                          ("Pressure coupling type:", self.pcoupltype_combo),
                          ("Compressibility:", self.compress_spin), ("Electrostatics:", self.coulomb_combo),
@@ -345,6 +358,7 @@ class GromacsInputDialog(QDialog):
         c.addRow("", self.dispcorr_check)
         c.addRow("", self.tcsplit_check)
         c.addRow("", self.posres_check)
+        c.addRow("Restrained types:", self.posres_types_edit)
         layout.addWidget(common)
 
         steps = QGroupBox("Stages")
@@ -368,7 +382,7 @@ class GromacsInputDialog(QDialog):
             s.addRow(label, w)
         layout.addWidget(steps)
 
-        extra = QGroupBox("Extra .mdp lines (appended verbatim)")
+        extra = QGroupBox("Extra .mdp lines (added; a key written above is replaced)")
         e = QVBoxLayout(extra)
         self.extra_stage_combo = QComboBox()
         for stage in mdp.STAGES:
@@ -467,6 +481,7 @@ class GromacsInputDialog(QDialog):
             "md_integrator": self.md_integrator_combo.currentText(),
             "thermostat": self.thermostat_combo.currentText(),
             "tau_t": self.tau_t_spin.value(),
+            "tau_t_sd": self.tau_t_sd_spin.value(),
             "barostat": self.barostat_combo.currentText(),
             "tau_p": self.tau_p_spin.value(),
             "pcoupltype": self.pcoupltype_combo.currentText(),
@@ -495,6 +510,7 @@ class GromacsInputDialog(QDialog):
             "angles": [spin.value() for spin in self.angle_spins],
             "write_index": self.index_check.isChecked(),
             "write_scripts": self.scripts_check.isChecked(),
+            "posres_types": self.posres_types_edit.text().strip(),
             "mdp": m,
         }
 
@@ -517,6 +533,7 @@ class GromacsInputDialog(QDialog):
                 spin.setValue(float(value))
             self.index_check.setChecked(bool(s["write_index"]))
             self.scripts_check.setChecked(bool(s["write_scripts"]))
+            self.posres_types_edit.setText(str(s["posres_types"]))
             for stage, check in self.stage_checks.items():
                 check.setChecked(bool(m["stages"].get(stage, True)))
             self.temp_spin.setValue(float(m["temperature"]))
@@ -531,6 +548,7 @@ class GromacsInputDialog(QDialog):
             self._set_combo(self.md_integrator_combo, m["md_integrator"])
             self._set_combo(self.thermostat_combo, m["thermostat"])
             self.tau_t_spin.setValue(float(m["tau_t"]))
+            self.tau_t_sd_spin.setValue(float(m["tau_t_sd"]))
             self._set_combo(self.barostat_combo, m["barostat"])
             self.tau_p_spin.setValue(float(m["tau_p"]))
             self._set_combo(self.pcoupltype_combo, m["pcoupltype"])
@@ -573,6 +591,11 @@ class GromacsInputDialog(QDialog):
         self.cubic_check.setEnabled(source in ("auto", "padding"))
         for spin in self.length_spins + self.angle_spins:
             spin.setEnabled(source == "lengths")
+        sd = self.md_integrator_combo.currentText() == "sd"  # sd is its own thermostat
+        self.thermostat_combo.setEnabled(not sd)
+        self.tau_t_spin.setEnabled(not sd)
+        self.tau_t_sd_spin.setEnabled(sd)
+        self.posres_types_edit.setEnabled(self.posres_check.isChecked())
 
     def _changed(self, *_args):
         if self._updating:
@@ -720,17 +743,20 @@ class GromacsInputDialog(QDialog):
             self.system_label.setText(error)
             self.messages.setPlainText(error)
             return
+        cell_error = ""
         try:
             cell, cell_source = self._cell_property(mol)
         except md_cell.CellError as exc:
             cell, cell_source = None, ""
-            mdff_error = (mdff_error + "\n" if mdff_error else "") + str(exc)
+            cell_error = str(exc)
         header = f"Generated by MoleditPy {PLUGIN_NAME} {PLUGIN_VERSION}"
         cif_lattice, cif_incomplete = self._cif_cell()
         self.bundle = build_bundle(model, settings, doc, cell, cif_lattice, header, cif_incomplete)
-        messages = list(self.bundle.errors)
-        if mdff_error:
-            messages.append(mdff_error)
+        if mdff_error:  # a chosen file must be used, not replaced by the built-in tables
+            self.bundle.errors.append(mdff_error)
+        messages = [f"ERROR: {text}" for text in self.bundle.errors]
+        if cell_error:
+            messages.append(cell_error)
         if cell_source == "remembered moleditpy_cell":
             messages.append("The molecule lost its moleditpy_cell (undo or reload); using the remembered cell.")
         record = remembered_cell_text(mol) if cell is not None else ""

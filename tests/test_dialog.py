@@ -1,5 +1,6 @@
 """Real-PySide6 dialog tests (offscreen)."""
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -288,3 +289,34 @@ Cl1 Cl 0.5 0.5 0.5
     assert box == ["4.00000", "2.10000", "2.20000"]
     dlg.close()
     plugin.remembered_cell.clear()
+
+
+def _asymmetric_preview():
+    """The preview another generator draws of a CIF it could not expand."""
+    from gromacs_input_generator import cell_preview
+    from gromacs_input_generator.cell_model import cell_from_viewer_structure
+
+    cell = cell_from_viewer_structure(_asymmetric_structure(), expand_asymmetric=False)
+    return cell_preview.build_molecule(cell)
+
+
+def test_warning_of_a_previewed_crystal_is_shown(qapp, presets_file):
+    mol = _asymmetric_preview()
+    dlg = main_dialog.GromacsInputDialog(get_molecule=lambda: mol)
+    assert "asymmetric unit" in dlg.messages.toPlainText()
+    mol.ClearProp("moleditpy_cell")  # as an undo does
+    dlg.refresh_molecule()
+    assert "asymmetric unit" in dlg.messages.toPlainText()
+    dlg.close()
+    plugin.remembered_cell.clear()
+
+
+def test_slab_of_an_incomplete_crystal_is_warned_about():
+    from gromacs_input_generator import md_cell as cells
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("O"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    record = {"lattice": [[9, 0, 0], [0, 9, 0], [0, 0, 30]], "pbc": [True, True, False]}
+    assert cells.crystal_warnings(mol, json.dumps(record)) == []
+    warnings = cells.crystal_warnings(mol, json.dumps({**record, "incomplete": True}))
+    assert "asymmetric unit" in warnings[0]

@@ -36,7 +36,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import PLUGIN_NAME, PLUGIN_VERSION, SETTINGS_FILE, gmx_check, md_cell, mdp
+from . import (
+    PLUGIN_NAME,
+    PLUGIN_VERSION,
+    SETTINGS_FILE,
+    gmx_check,
+    md_cell,
+    mdp,
+    remembered_cell_text,
+)
 from .mdff import MdffError, load_mdff
 from .system_model import from_rdkit, molecule_stamp
 from .wheel_guard import install_wheel_guard
@@ -725,6 +733,8 @@ class GromacsInputDialog(QDialog):
             messages.append(mdff_error)
         if cell_source == "remembered moleditpy_cell":
             messages.append("The molecule lost its moleditpy_cell (undo or reload); using the remembered cell.")
+        record = remembered_cell_text(mol) if cell is not None else ""
+        self.bundle.warnings += md_cell.crystal_warnings(mol, record)
         messages += self.bundle.warnings
         self.messages.setPlainText("\n".join(messages))
         self._update_system_summary(model, cell_source)

@@ -60,6 +60,13 @@ def remember_cell(mol):
     return False
 
 
+def remembered_cell_text(mol):
+    """The remembered cell of a molecule with the same atom count, or ""."""
+    if mol is None or not remembered_cell or mol.GetNumAtoms() != remembered_cell.get("natoms"):
+        return ""
+    return remembered_cell["json"]
+
+
 def restore_cell(mol):
     """Put the remembered cell back on a molecule that lost it (same atom count)."""
     from .md_cell import CELL_PROPERTY

@@ -29,7 +29,7 @@ def default_settings() -> dict:
         "mdff_path": "",
         "water_model": "TIP3P",
         "box_source": "auto",  # auto, cell, cif, padding, lengths
-        "padding": 1.0,  # nm
+        "padding": 1.2,  # nm; the cut-offs are 1.0 or more
         "cubic": False,
         "lengths": [3.0, 3.0, 3.0],  # nm
         "angles": [90.0, 90.0, 90.0],

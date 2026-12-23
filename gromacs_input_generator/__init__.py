@@ -11,7 +11,7 @@ import os
 _log = logging.getLogger(__name__)
 
 PLUGIN_NAME = "GROMACS Input Generator"
-PLUGIN_VERSION = "0.2.2"
+PLUGIN_VERSION = "0.2.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Write GROMACS inputs (.gro with triclinic boxes, .top/.itp from a moleditpy-mdff "
@@ -58,6 +58,13 @@ def remember_cell(mol):
     except Exception as exc:  # noqa: BLE001 - pragma: no cover - RDKit-like guard
         _log.debug("%s: could not read the cell property: %s", PLUGIN_NAME, exc)
     return False
+
+
+def remembered_cell_text(mol):
+    """The remembered cell of a molecule with the same atom count, or ""."""
+    if mol is None or not remembered_cell or mol.GetNumAtoms() != remembered_cell.get("natoms"):
+        return ""
+    return remembered_cell["json"]
 
 
 def restore_cell(mol):

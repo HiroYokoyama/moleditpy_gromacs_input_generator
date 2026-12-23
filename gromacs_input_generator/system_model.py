@@ -54,6 +54,7 @@ class SystemModel:
     bonds: list[tuple[int, int]] = field(default_factory=list)
     fragments: list[Fragment] = field(default_factory=list)
     has_residue_info: bool = False
+    deuterium: int = 0  # atoms written as H
 
     @property
     def coords(self) -> np.ndarray:
@@ -222,6 +223,19 @@ def water_order(model: SystemModel, fragment: Fragment) -> list[int]:
     return oxygen + hydrogens
 
 
+def molecule_stamp(mol):
+    """A value that changes with the atoms, bonds, coordinates or properties of the molecule."""
+    if mol is None:
+        return None
+    from rdkit import Chem
+
+    options = Chem.PropertyPickleOptions
+    # Without private and computed properties: reading the molecule can add those.
+    flags = int(options.MolProps) | int(options.AtomProps)
+    flags |= int(getattr(options, "CoordsAsDouble", 0))
+    return id(mol), hash(mol.ToBinary(flags))
+
+
 def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
     """Read the host RDKit molecule (needs a conformer)."""
     if mol is None:
@@ -231,6 +245,7 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
     conf = mol.GetConformer()
     elements, coords, names, resnames, resnums, charges = [], [], [], [], [], []
     has_info = False
+    deuterium = 0
     for atom in mol.GetAtoms():
         idx = atom.GetIdx()
         symbol = atom.GetSymbol()
@@ -238,6 +253,8 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
             custom = atom.GetProp("custom_symbol").strip()
             if custom and custom[:2].isalpha():
                 symbol = normalize_symbol(custom)
+                deuterium += custom == "D"
+        deuterium += atom.GetAtomicNum() == 1 and atom.GetIsotope() == 2
         if atom.GetAtomicNum() == 0:
             raise ValueError(
                 f"Atom {idx + 1} is a dummy/ghost atom; remove it before writing an MD input."
@@ -257,7 +274,7 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
             resnames.append("")
             resnums.append(0)
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()]
-    return build_system(
+    model = build_system(
         elements,
         coords,
         bonds,
@@ -267,3 +284,5 @@ def from_rdkit(mol, infer_bonds: bool = True) -> SystemModel:
         formal_charges=charges,
         infer_bonds=infer_bonds,
     )
+    model.deuterium = deuterium
+    return model

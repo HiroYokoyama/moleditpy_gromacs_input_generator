@@ -1,12 +1,15 @@
 """Real-PySide6 dialog tests (offscreen)."""
 
+import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("PySide6")
 Chem = pytest.importorskip("rdkit.Chem")
 from conftest import flush_qt
+from PySide6.QtCore import QEvent
 from rdkit.Chem import AllChem
 
 import gromacs_input_generator as plugin
@@ -195,3 +198,125 @@ def _assert_tabs_scroll_and_ignore_the_wheel(dlg):
 
 def test_settings_tabs_scroll_and_ignore_the_wheel(dialog):
     _assert_tabs_scroll_and_ignore_the_wheel(dialog)
+
+
+def _asymmetric_structure():
+    """What the CIF Viewer holds of a CIF it could not expand."""
+    atom = SimpleNamespace(label="Na1", element="Na", fract=(0.0, 0.0, 0.0), occupancy=1.0)
+    return SimpleNamespace(
+        name="nacl", lattice=[[28.0, 0, 0], [0, 28.0, 0], [0, 0, 28.0]], atoms=(atom,),
+        cell_lengths=(28.0, 28.0, 28.0), cell_angles=(90.0, 90.0, 90.0),
+        space_group="F m -3 m", is_asymmetric_unit_only=True,
+    )
+
+
+def _gro_x(text):
+    return float(text.splitlines()[2][20:28])
+
+
+def test_preview_follows_a_molecule_edited_in_place(dialog):
+    before = _gro_x(dialog.bundle.files["conf.gro"])
+    conformer = dialog.mol.GetConformer()
+    x, y, z = conformer.GetAtomPosition(0)
+    dialog.mol.SetProp("moleditpy_cell", cell_to_json([[30, 0, 0], [0, 30, 0], [0, 0, 30]]))
+    dialog.update_preview()
+    boxed = _gro_x(dialog.bundle.files["conf.gro"])
+    conformer.SetAtomPosition(0, (x + 0.5, y, z))
+    dialog.show()
+    dialog.follow_molecule()
+    assert _gro_x(dialog.bundle.files["conf.gro"]) == pytest.approx(boxed + 0.05, abs=2e-3)
+    assert before != boxed
+
+
+def test_returning_to_the_dialog_reads_the_edited_molecule_once(dialog, qapp, monkeypatch):
+    dialog.show()
+    dialog.activateWindow()
+    qapp.processEvents()
+    calls = []
+    update = dialog.update_preview
+    monkeypatch.setattr(dialog, "update_preview", lambda: (calls.append(1), update()))
+    monkeypatch.setattr(dialog, "isActiveWindow", lambda: True)
+    qapp.sendEvent(dialog, QEvent(QEvent.Type.ActivationChange))
+    assert calls == []
+    dialog.mol.GetConformer().SetAtomPosition(0, (1.0, 2.0, 3.0))
+    qapp.sendEvent(dialog, QEvent(QEvent.Type.ActivationChange))
+    qapp.sendEvent(dialog, QEvent(QEvent.Type.ActivationChange))
+    assert calls == [1]
+
+
+def test_box_of_an_unexpanded_crystal_is_warned_about(dialog):
+    holder = SimpleNamespace(structure=_asymmetric_structure())
+    dialog.get_cif_viewer = lambda: holder
+    dialog.update_preview()
+    assert "only the asymmetric unit" in dialog.messages.toPlainText()
+    holder.structure.is_asymmetric_unit_only = False
+    dialog.update_preview()
+    assert "only the asymmetric unit" not in dialog.messages.toPlainText()
+
+
+def test_deuterium_mass_is_warned_about(dialog):
+    assert "deuterium" not in dialog.messages.toPlainText()
+    hydrogen = next(a for a in dialog.mol.GetAtoms() if a.GetSymbol() == "H")
+    hydrogen.SetProp("custom_symbol", "D")
+    dialog.refresh_molecule()
+    assert "1 deuterium atom(s)" in dialog.messages.toPlainText()
+
+
+def test_crystal_shown_by_another_generator_keeps_its_cell(qapp, presets_file):
+    from gromacs_input_generator import cell_preview
+    from gromacs_input_generator.cell_model import make_supercell, parse_cif
+
+    cif = """data_kcl
+_cell_length_a 20.0
+_cell_length_b 21.0
+_cell_length_c 22.0
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+K1 K 0 0 0
+Cl1 Cl 0.5 0.5 0.5
+"""
+    mol = cell_preview.build_molecule(make_supercell(parse_cif(cif), (2, 1, 1)))
+    dlg = main_dialog.GromacsInputDialog(get_molecule=lambda: mol)
+    box = dlg.bundle.files["conf.gro"].splitlines()[-1].split()
+    assert box == ["4.00000", "2.10000", "2.20000"]
+    dlg.close()
+    plugin.remembered_cell.clear()
+
+
+def _asymmetric_preview():
+    """The preview another generator draws of a CIF it could not expand."""
+    from gromacs_input_generator import cell_preview
+    from gromacs_input_generator.cell_model import cell_from_viewer_structure
+
+    cell = cell_from_viewer_structure(_asymmetric_structure(), expand_asymmetric=False)
+    return cell_preview.build_molecule(cell)
+
+
+def test_warning_of_a_previewed_crystal_is_shown(qapp, presets_file):
+    mol = _asymmetric_preview()
+    dlg = main_dialog.GromacsInputDialog(get_molecule=lambda: mol)
+    assert "asymmetric unit" in dlg.messages.toPlainText()
+    mol.ClearProp("moleditpy_cell")  # as an undo does
+    dlg.refresh_molecule()
+    assert "asymmetric unit" in dlg.messages.toPlainText()
+    dlg.close()
+    plugin.remembered_cell.clear()
+
+
+def test_slab_of_an_incomplete_crystal_is_warned_about():
+    from gromacs_input_generator import md_cell as cells
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("O"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    record = {"lattice": [[9, 0, 0], [0, 9, 0], [0, 0, 30]], "pbc": [True, True, False]}
+    assert cells.crystal_warnings(mol, json.dumps(record)) == []
+    warnings = cells.crystal_warnings(mol, json.dumps({**record, "incomplete": True}))
+    assert "asymmetric unit" in warnings[0]

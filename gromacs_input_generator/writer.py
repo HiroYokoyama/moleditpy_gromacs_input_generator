@@ -189,7 +189,7 @@ def write_posre(mt) -> str:
 
 
 def build_bundle(model, settings: dict, mdff_doc=None, cell_prop=None, cif_lattice=None,
-                 header: str = "") -> Bundle:
+                 header: str = "", cif_incomplete: bool = False) -> Bundle:
     settings = merge_settings(default_settings(), settings or {})
     files: dict[str, str] = {}
     errors: list[str] = []
@@ -206,6 +206,14 @@ def build_bundle(model, settings: dict, mdff_doc=None, cell_prop=None, cif_latti
         warnings.append(
             f"The cell property specifies non-3D periodicity ({cell_prop['pbc']}); "
             "GROMACS .mdp files use pbc = xyz."
+        )
+
+    if cif_incomplete and box.source == "CIF Viewer cell":
+        warnings.append(md_cell.INCOMPLETE_CRYSTAL)
+    if model.deuterium:
+        warnings.append(
+            f"{model.deuterium} deuterium atom(s) are written as H with the mass of ordinary "
+            "hydrogen, unless the force-field file gives another; set 2.014 in the .itp yourself."
         )
 
     base = (settings.get("basename") or "conf").strip() or "conf"

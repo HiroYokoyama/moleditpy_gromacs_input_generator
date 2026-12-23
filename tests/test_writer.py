@@ -26,6 +26,11 @@ def test_default_bundle_files_and_gro_format():
     assert len(box_line.split()) == 3
 
 
+def test_default_box_keeps_the_molecule_outside_its_own_cutoff():
+    # The cut-offs are 1.0 nm, 1.2 nm with the CHARMM settings.
+    assert writer.default_settings()["padding"] == 1.2
+
+
 def test_padding_box_contains_every_atom():
     model = example_system()
     bundle = writer.build_bundle(model, {"padding": 1.0})

@@ -85,7 +85,7 @@ def test_required_metadata():
     for name in ("PLUGIN_NAME", "PLUGIN_VERSION", "PLUGIN_AUTHOR", "PLUGIN_DESCRIPTION",
                  "PLUGIN_SUPPORTED_MOLEDITPY_VERSION", "PLUGIN_LICENSE", "PLUGIN_CATEGORY"):
         assert getattr(plugin, name, "").strip(), f"{name} must be set"
-    assert plugin.PLUGIN_VERSION == "0.2.3"
+    assert plugin.PLUGIN_VERSION == "0.2.4"
     assert plugin.PLUGIN_AUTHOR == "HiroYokoyama"
     assert plugin.PLUGIN_LICENSE == "LGPL-3.0-or-later"
     assert plugin.PLUGIN_CATEGORY == "Input Generator"
@@ -157,6 +157,35 @@ def test_load_handler_ignores_junk(context):
         context.load_handlers[0](junk)
     assert plugin.current_settings == before
     assert plugin.remembered_cell == {}
+
+
+def test_loaded_settings_are_saved_again_without_opening_the_dialog(context):
+    context.load_handlers[0]({"settings": {"water_model": "SPC/E"}})
+    assert context.save_handlers[0]()["settings"]["water_model"] == "SPC/E"
+    context.reset_handlers[0]()
+    assert context.save_handlers[0]() == {}
+
+
+def test_removed_cell_does_not_come_back(context):
+    """From MoleditPy 5.4 a missing cell was removed; older hosts lose it on their own."""
+    context.current_molecule = FakeMol(3, {"moleditpy_cell": CELL})
+    context.save_handlers[0]()
+    context.current_molecule = FakeMol(3)
+    context.moleditpy_version = "5.3.2"
+    assert context.save_handlers[0]()["cell"]["json"] == CELL
+    context.moleditpy_version = "5.4.0"
+    assert context.save_handlers[0]() == {}
+    assert plugin.remembered_cell_text(context.current_molecule) == ""
+
+
+def test_loaded_cell_waits_for_the_molecule(context, qapp):
+    context.moleditpy_version = "5.4.0"
+    context.current_molecule = FakeMol(5)  # the molecule of the previous project
+    context.load_handlers[0]({"cell": {"json": CELL, "natoms": 3}})
+    plugin.remember_cell(context.current_molecule)
+    context.current_molecule = FakeMol(3)
+    qapp.processEvents()
+    assert context.current_molecule.GetProp("moleditpy_cell") == CELL
 
 
 def test_reset_handler(context):

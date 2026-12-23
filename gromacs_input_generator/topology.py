@@ -19,8 +19,11 @@ from dataclasses import dataclass, field
 
 from . import ff_tables
 from .elements import atomic_number
-from .mdff import coverage, element_mismatches
+from .mdff import MdffError, bond_mismatches, coverage, element_mismatches, infer_system
 from .system_model import SystemModel, water_order
+
+CHARGE_DECIMALS = 10
+NEUTRAL_TOLERANCE = 1e-4  # e; above it grompp warns about a net charge
 
 
 @dataclass
@@ -47,6 +50,12 @@ class MolType:
         return sum(a["charge"] for a in self.atoms)
 
     @property
+    def written_charge(self) -> float:
+        """The charge grompp reads: sum of the rounded charges, snapped to an integer within 1e-6."""
+        total = sum(round(a["charge"], CHARGE_DECIMALS) for a in self.atoms)
+        return float(round(total)) if abs(total - round(total)) <= 1e-6 else total
+
+    @property
     def is_todo(self) -> bool:
         return self.source == "skeleton"
 
@@ -69,6 +78,7 @@ class Topology:
     fudge_qq: float = 0.8333
     gen_pairs: bool = True
     warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)  # the files would be wrong
     source_note: str = ""
 
     @property
@@ -92,7 +102,7 @@ class Topology:
 
     @property
     def total_charge(self) -> float:
-        return sum(self.moltypes[b.moltype].charge for b in self.blocks)
+        return sum(self.moltypes[b.moltype].written_charge for b in self.blocks)
 
     @property
     def has_todo(self) -> bool:
@@ -174,15 +184,44 @@ def _add_atomtype(atomtypes: dict[str, dict], name: str, element: str, mass: flo
     return new_name
 
 
+def _settle_order(mt: dict) -> list[int]:
+    """Atom order for the topology: SETTLE needs a water in the order O, H, H."""
+    order = list(range(len(mt["atoms"])))
+    if mt["settles"] and len(order) == 3:
+        oxygen = mt["settles"][0]["i"]
+        order = [oxygen] + [k for k in order if k != oxygen]
+    return order
+
+
+def _reordered(mt: dict, order: Sequence[int]) -> dict:
+    """The mdff molecule type with its atoms in ``order``."""
+    new = {old: k for k, old in enumerate(order)}
+
+    def move(entries, keys):
+        return [{**entry, **{key: new[entry[key]] for key in keys}} for entry in entries]
+
+    return {
+        **mt,
+        "atoms": [mt["atoms"][k] for k in order],
+        "bonds": move(mt["bonds"], ("i", "j")),
+        "angles": move(mt["angles"], ("i", "j", "k_atom")),
+        "torsions": move(mt["torsions"], ("i", "j", "k_atom", "l")),
+        "constraints": move(mt["constraints"], ("i", "j")),
+        "settles": move(mt["settles"], ("i",)),
+    }
+
+
 def _moltype_from_mdff(mt: dict, model: SystemModel, start: int, atomtypes, warnings,
                        clean_name: str | None = None) -> MolType:
     name = clean_name or _clean_name(mt["name"], "MOL")
-    indices = list(range(start, start + len(mt["atoms"])))
+    order = _settle_order(mt)
+    mt = _reordered(mt, order)
+    indices = [start + k for k in order]
     resnrs, resnames = _residue_fields(model, indices, name)
     atoms = []
     for k, atom in enumerate(mt["atoms"]):
-        element = atom["element"].capitalize() or model.atoms[start + k].element
-        mass = float(atom["mass"]) if atom["mass"] is not None else model.atoms[start + k].mass
+        element = atom["element"].capitalize() or model.atoms[indices[k]].element
+        mass = float(atom["mass"]) if atom["mass"] is not None else model.atoms[indices[k]].mass
         raw_type = re.sub(r"\s+", "_", str(atom["type"]).strip()) or f"T_{element}"
         raw_name = re.sub(r"\s+", "_", str(atom["name"]).strip()) or f"{element}{k + 1}"
         type_name = _add_atomtype(
@@ -218,8 +257,24 @@ def _moltype_from_mdff(mt: dict, model: SystemModel, start: int, atomtypes, warn
     return result
 
 
-def _water_moltype(model_name: str, atomtypes, warnings) -> MolType:
-    w = ff_tables.WATER_MODELS[model_name]
+def _water_isotopes(model: SystemModel, waters: Sequence[Sequence[int]], warnings) -> tuple:
+    """Isotope masses (O, H, H) for the built-in water; SETTLE allows one set of masses."""
+    found = {tuple(model.atoms[i].isotope_mass for i in order) for order in waters}
+    if len(found) == 1:
+        masses = found.pop()
+        if masses[1] == masses[2]:
+            return masses
+    warnings.append(
+        "Waters with different isotopes, or with one H and one D, are written with natural "
+        "masses: GROMACS allows only one set of masses for rigid water."
+    )
+    return (0.0, 0.0, 0.0)
+
+
+def _water_moltype(model_name: str, atomtypes, warnings, isotopes=(0.0, 0.0, 0.0)) -> MolType:
+    w = dict(ff_tables.WATER_MODELS[model_name])
+    w["o_mass"] = isotopes[0] or w["o_mass"]
+    w["h_mass"] = isotopes[1] or w["h_mass"]
     o_type = _add_atomtype(atomtypes, w["o_type"], "O", w["o_mass"], w["o_sigma"], w["o_epsilon"], warnings)
     h_type = _add_atomtype(atomtypes, w["h_type"], "H", w["h_mass"], 0.0, 0.0, warnings)
     res = ff_tables.WATER_RESNAME
@@ -238,7 +293,8 @@ def _water_moltype(model_name: str, atomtypes, warnings) -> MolType:
     return mt
 
 
-def _ion_moltype(element: str, water_model: str, atomtypes, warnings) -> MolType | None:
+def _ion_moltype(element: str, water_model: str, atomtypes, warnings,
+                 isotope_mass: float = 0.0) -> MolType | None:
     params = ff_tables.ion_parameters(element, water_model)
     if params is None:
         return None
@@ -246,7 +302,8 @@ def _ion_moltype(element: str, water_model: str, atomtypes, warnings) -> MolType
         atomtypes, params["type"], element, params["mass"], params["sigma"], params["epsilon"], warnings
     )
     atoms = [{"name": params["name"], "type": type_name, "charge": params["charge"],
-              "mass": params["mass"], "resnr": 1, "resname": params["name"], "element": element}]
+              "mass": isotope_mass or params["mass"], "resnr": 1, "resname": params["name"],
+              "element": element}]
     mt = MolType(name=params["name"], source="ion", atoms=atoms, nrexcl=1)
     mt.notes.append(f"Joung-Cheatham/Li-Merz ion parameters for {water_model} water.")
     return mt
@@ -273,6 +330,7 @@ def _skeleton_moltype(name: str, model: SystemModel, indices: Sequence[int]) -> 
 def build_topology(model: SystemModel, mdff_doc: dict | None = None,
                    water_model: str = "TIP3P") -> Topology:
     warnings: list[str] = []
+    errors: list[str] = []
     atomtypes: dict[str, dict] = {}
     moltypes: dict[str, MolType] = {}
     blocks: list[Block] = []
@@ -285,9 +343,18 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
         rule = mdff_doc["combination_rule"]
         fudge_lj, fudge_qq = mdff_doc["fudge_lj"], mdff_doc["fudge_qq"]
         source_note = f"moleditpy-mdff ({mdff_doc.get('source') or 'unknown source'})"
-        spans, cov_warnings = coverage(mdff_doc, natoms)
-        warnings.extend(cov_warnings)
-        warnings.extend(element_mismatches(mdff_doc, spans, model.elements))
+        try:
+            mdff_doc = infer_system(mdff_doc, natoms)
+        except MdffError as exc:
+            errors.append(str(exc))
+        spans, cov_errors = coverage(mdff_doc, natoms)
+        errors.extend(cov_errors)
+        mismatches = element_mismatches(mdff_doc, spans, model.elements)
+        if not mismatches and not model.bonds_guessed:
+            mismatches = bond_mismatches(mdff_doc, spans, model.bonds)
+        errors.extend(mismatches)
+        orders = {name: _settle_order(mt) for name, mt in mdff_doc["types_by_name"].items()}
+        heavier = 0
         mdff_names: dict[str, str] = {}
         for start, end, raw_name in spans:
             if raw_name not in mdff_names:
@@ -299,12 +366,24 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
                     mdff_doc["types_by_name"][raw_name], model, start, atomtypes, warnings,
                     clean_name=clean,
                 )
-            blocks.append(Block(mdff_names[raw_name], list(range(start, end))))
+            blocks.append(Block(mdff_names[raw_name], [start + k for k in orders[raw_name]]))
+            for atom, given in zip(model.atoms[start:end], mdff_doc["types_by_name"][raw_name]["atoms"]):
+                heavier += bool(atom.isotope_mass) and abs(atom.isotope_mass - given["mass"]) > 0.02
             for i in range(start, end):
                 covered[i] = True
+        if heavier:
+            warnings.append(
+                f"{heavier} isotope-labelled atom(s) keep the mass of the force-field file, which "
+                "is not that of the isotope; set it in the .itp yourself."
+            )
 
     by_signature: dict[tuple, str] = {}
     skeleton_count = 0
+    water_name = ""
+    ion_names: dict[tuple, str] = {}
+    waters = [water_order(model, f) for f in model.fragments
+              if f.kind == "water" and not any(covered[i] for i in f.atoms)]
+    water_isotopes = _water_isotopes(model, waters, warnings) if waters else (0.0, 0.0, 0.0)
     for fragment in model.fragments:
         todo = [i for i in fragment.atoms if not covered[i]]
         if not todo:
@@ -316,25 +395,24 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
                 "covers but are not in it themselves; they get a TODO skeleton."
             )
         if not partial and fragment.kind == "water":
-            name = ff_tables.WATER_RESNAME
-            if name in moltypes and moltypes[name].source != "water":
-                name = _unique("SOL", moltypes)
-            if name not in moltypes:
-                moltypes[name] = _water_moltype(water_model, atomtypes, warnings)
-                moltypes[name].name = name
-            blocks.append(Block(name, water_order(model, fragment)))
+            if not water_name:
+                water_name = _unique(ff_tables.WATER_RESNAME, moltypes)
+                moltypes[water_name] = _water_moltype(water_model, atomtypes, warnings, water_isotopes)
+                moltypes[water_name].name = water_name
+            blocks.append(Block(water_name, water_order(model, fragment)))
             continue
         if not partial and fragment.kind == "ion":
             element = model.atoms[fragment.atoms[0]].element
             params = ff_tables.ion_parameters(element, water_model)
             if params is not None:
-                name = params["name"]
-                if name in moltypes and moltypes[name].source != "ion":
-                    name = _unique(name, moltypes)
-                if name not in moltypes:
-                    ion = _ion_moltype(element, water_model, atomtypes, warnings)
+                isotope_mass = model.atoms[fragment.atoms[0]].isotope_mass
+                name = ion_names.get((element, isotope_mass))
+                if name is None:
+                    name = _unique(params["name"], moltypes)
+                    ion = _ion_moltype(element, water_model, atomtypes, warnings, isotope_mass)
                     ion.name = name
                     moltypes[name] = ion
+                    ion_names[(element, isotope_mass)] = name
                 ion = moltypes[name]
                 formal = model.atoms[fragment.atoms[0]].formal_charge
                 if formal and abs(formal - ion.charge) > 1e-6:
@@ -359,7 +437,8 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
     blocks.sort(key=lambda b: min(b.atoms))
     topo = Topology(
         moltypes=moltypes, blocks=blocks, atomtypes=atomtypes, combination_rule=rule,
-        fudge_lj=fudge_lj, fudge_qq=fudge_qq, warnings=warnings, source_note=source_note,
+        fudge_lj=fudge_lj, fudge_qq=fudge_qq, warnings=warnings, errors=errors,
+        source_note=source_note,
     )
     if topo.reordered:
         warnings.append(
@@ -378,8 +457,8 @@ def build_topology(model: SystemModel, mdff_doc: dict | None = None,
             f"The force-field file uses combination rule {rule}, while built-in water/ion "
             "parameters are calibrated for rule 2 (Lorentz-Berthelot)."
         )
-    if not topo.has_todo and abs(topo.total_charge) > 1e-3:
-        warnings.append(f"The system is not neutral (net charge {topo.total_charge:+.4f} e); PME will add a uniform background.")
+    if not topo.has_todo and abs(topo.total_charge) > NEUTRAL_TOLERANCE:
+        warnings.append(f"The system is not neutral (net charge {topo.total_charge:+.6g} e).")
     return topo
 
 
@@ -437,11 +516,11 @@ def write_itp(mt: MolType, gen_pairs: bool = True) -> str:
     for note in mt.notes:
         lines.append(f"; {note}")
     lines += ["[ moleculetype ]", "; name  nrexcl", f"{mt.name:<10s} {mt.nrexcl}", "", "[ atoms ]",
-              ";   nr  type        resnr residue  atom   cgnr    charge       mass"]
+              ";   nr  type        resnr residue  atom   cgnr        charge       mass"]
     for k, atom in enumerate(mt.atoms, start=1):
         lines.append(
             f"{k:6d}  {atom['type']:<11s} {atom['resnr']:5d} {atom['resname']:<7s} "
-            f"{atom['name']:<6s} {k:5d} {atom['charge']:10.6f} {atom['mass']:10.5f}"
+            f"{atom['name']:<6s} {k:5d} {atom['charge']:14.{CHARGE_DECIMALS}f} {atom['mass']:10.5f}"
         )
     if mt.source == "water" and mt.settles is not None:
         w = mt.flexible_water

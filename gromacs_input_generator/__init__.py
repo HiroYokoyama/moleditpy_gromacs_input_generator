@@ -7,11 +7,12 @@ an index file and run.sh/run.bat from the current molecule.
 import copy
 import logging
 import os
+import re
 
 _log = logging.getLogger(__name__)
 
 PLUGIN_NAME = "GROMACS Input Generator"
-PLUGIN_VERSION = "0.2.3"
+PLUGIN_VERSION = "0.2.4"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Write GROMACS inputs (.gro with triclinic boxes, .top/.itp from a moleditpy-mdff "
@@ -33,10 +34,11 @@ from .writer import default_settings, merge_settings
 _context = None
 _dialog_opened = False
 
-# Last cell seen on the molecule: {"json": str, "natoms": int}.  The host's
-# undo snapshots and project files drop molecule-level RDKit properties, so the
-# plugin keeps a copy and restores it.
+# Last cell seen on the molecule: {"json": str, "natoms": int}.  Before MoleditPy
+# 5.4.0 undo snapshots and project files drop molecule-level RDKit properties, so
+# the plugin keeps a copy and restores it.
 remembered_cell = {}
+_cell_restore_pending = False
 
 
 def get_default_settings():
@@ -46,8 +48,14 @@ def get_default_settings():
 current_settings = get_default_settings()
 
 
+def host_keeps_cell():
+    """True when undo and project files keep the cell, so a missing cell was removed."""
+    version = str(getattr(_context, "moleditpy_version", "") or "")
+    return tuple(int(part) for part in re.findall(r"\d+", version)[:2]) >= (5, 4)
+
+
 def remember_cell(mol):
-    """Record the molecule's moleditpy_cell (if any) for later restoration."""
+    """Record the molecule's moleditpy_cell; forget the old one when it was removed."""
     from .md_cell import CELL_PROPERTY
 
     try:
@@ -55,6 +63,8 @@ def remember_cell(mol):
             remembered_cell.clear()
             remembered_cell.update({"json": mol.GetProp(CELL_PROPERTY), "natoms": mol.GetNumAtoms()})
             return True
+        if mol is not None and not _cell_restore_pending and host_keeps_cell():
+            remembered_cell.clear()
     except Exception as exc:  # noqa: BLE001 - pragma: no cover - RDKit-like guard
         _log.debug("%s: could not read the cell property: %s", PLUGIN_NAME, exc)
     return False
@@ -83,6 +93,13 @@ def restore_cell(mol):
     except Exception as exc:  # noqa: BLE001 - pragma: no cover - RDKit-like guard
         _log.debug("%s: could not restore the cell property: %s", PLUGIN_NAME, exc)
         return False
+
+
+def _restore_loaded_cell():
+    """Finish a project load: the host has restored the molecule by now."""
+    global _cell_restore_pending
+    _cell_restore_pending = False
+    restore_cell(_current_molecule())
 
 
 def _current_molecule(mw=None):
@@ -150,6 +167,7 @@ def initialize(context):
         return state
 
     def load_state(data):
+        global _cell_restore_pending, _dialog_opened
         if not isinstance(data, dict):
             return
         saved = data.get("settings")
@@ -157,6 +175,7 @@ def initialize(context):
             merged = merge_settings(get_default_settings(), saved)
             current_settings.clear()
             current_settings.update(merged)
+            _dialog_opened = True  # keep them in the project when it is saved again
             dlg = context.get_window(WINDOW_ID)
             if dlg is not None:
                 try:
@@ -172,8 +191,10 @@ def initialize(context):
             try:
                 from PySide6.QtCore import QTimer
 
-                QTimer.singleShot(0, lambda: restore_cell(_current_molecule()))
+                _cell_restore_pending = True
+                QTimer.singleShot(0, _restore_loaded_cell)
             except Exception as exc:  # noqa: BLE001 - pragma: no cover - headless guard
+                _cell_restore_pending = False
                 _log.debug("%s: could not schedule the cell restore: %s", PLUGIN_NAME, exc)
 
     def handle_reset():

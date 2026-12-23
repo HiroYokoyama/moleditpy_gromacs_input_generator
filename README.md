@@ -59,9 +59,8 @@ setting (a along x, b in the xy plane) together with the coordinates, and reduce
 that |b_x|, |c_x| <= a_x/2 and |c_y| <= b_y/2. A cut-off longer than half the
 smallest box width is reported before `grompp` sees it.
 
-MoleditPy's undo snapshots and project files store the molecule with RDKit's
-`ToBinary()`, which drops molecule properties, so `moleditpy_cell` is lost after an
-undo or a save and reopen. The plugin keeps the last cell it saw, stores it in the
+Before MoleditPy 5.4.0, undo snapshots and project files drop molecule properties, so
+`moleditpy_cell` is lost after an undo or a save and reopen. The plugin keeps the last cell it saw, stores it in the
 project and puts it back on the molecule after loading when the atom count matches.
 
 ![Box and coordinates](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_gromacs_input_generator/main/docs/images/dialog_box_gro.png)
@@ -72,9 +71,9 @@ Energy minimisation (steep / cg / l-bfgs), NVT (velocities generated), NPT and
 production (continuing from the previous checkpoint). Temperature, pressure, time
 step, constraints, thermostat (V-rescale, Nose-Hoover, Berendsen or the sd
 integrator), barostat (C-rescale, Parrinello-Rahman, Berendsen; NPT equilibration
-always uses C-rescale), coupling type, PME / reaction field, cut-offs, output
+uses C-rescale instead of Parrinello-Rahman, except with anisotropic coupling), coupling type, PME / reaction field, cut-offs, output
 frequencies, separate thermostat groups and position restraints are editable, and
-any extra `.mdp` lines can be appended per stage. Presets are kept in `settings.json`
+any extra `.mdp` lines can be added per stage; they replace a line with the same key. Presets are kept in `settings.json`
 beside the plugin.
 
 ![MD stages](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_gromacs_input_generator/main/docs/images/dialog_md_stages.png)

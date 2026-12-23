@@ -115,7 +115,63 @@ def test_stage_commands_chain():
 def test_scripts_run_every_stage(writer):
     text = writer(["em", "md"], "conf.gro", "topol.top")
     assert text.count("grompp") == 2 and text.count("mdrun -deffnm") == 2
-    assert "-maxwarn 0" in text
+    assert text.count("-maxwarn") == 2 and "MAXWARN" in text
+
+
+def test_scripts_accept_no_warning_unless_told():
+    assert 'MAXWARN="${MAXWARN:-0}"' in run_scripts.run_sh(["em"], "conf.gro", "topol.top")
+    assert 'if "%MAXWARN%"=="" set MAXWARN=0' in run_scripts.run_bat(["em"], "conf.gro", "topol.top")
+
+
+def test_anisotropic_coupling_keeps_a_barostat_that_supports_it():
+    s = mdp.default_mdp_settings()
+    s["pcoupltype"] = "anisotropic"
+    assert "C-rescale" in mdp.setting_errors(s)[0]
+    s["barostat"] = "Parrinello-Rahman"
+    assert mdp.setting_errors(s) == []
+    assert _value(mdp.stage_mdp("npt", s), "pcoupl") == "Parrinello-Rahman"
+    s["barostat"] = "C-rescale"
+    s["stages"].update(npt=False, md=False)
+    assert mdp.setting_errors(s) == []
+
+
+def test_grompp_warnings_that_stop_the_script():
+    s = mdp.default_mdp_settings()
+    assert mdp.grompp_warnings(s) == []
+    assert "net charge" in mdp.grompp_warnings(s, -1.0)[0]
+    s["coulombtype"] = "Reaction-Field"
+    assert mdp.grompp_warnings(s, -1.0) == []
+    s["thermostat"] = s["barostat"] = "Berendsen"
+    assert len(mdp.grompp_warnings(s)) == 2
+    s.update(thermostat="V-rescale", barostat="Parrinello-Rahman")
+    assert mdp.grompp_warnings(s) == []
+    s["stages"].update(nvt=False, npt=False)
+    assert "first MD stage" in mdp.grompp_warnings(s)[0]
+
+
+def test_extra_line_replaces_a_written_key():
+    s = mdp.default_mdp_settings()
+    s["posres"] = True
+    s["extra"]["nvt"] = "NST_LIST = 40 ; mine\ndefine = -DSOFT\n; note = kept"
+    text = mdp.stage_mdp("nvt", s)
+    assert not re.search(r"^nstlist", text, re.MULTILINE) and "NST_LIST = 40 ; mine" in text
+    assert [line for line in text.splitlines() if line.startswith("define")] == ["define = -DPOSRES -DSOFT"]
+    assert "; note = kept" in text
+
+
+def test_sd_uses_its_own_friction_time():
+    s = mdp.default_mdp_settings()
+    s["md_integrator"] = "sd"
+    assert _value(mdp.stage_mdp("md", s), "tau-t") == "1"
+    s["tau_t_sd"] = 2.5
+    assert _value(mdp.stage_mdp("md", s), "tau-t") == "2.5"
+
+
+def test_cut_off_check_leaves_room_for_the_minimisation_list():
+    s = mdp.default_mdp_settings()
+    assert "1.05 nm" in mdp.check_settings(s, 2.05)[0]
+    s["stages"]["em"] = False
+    assert mdp.check_settings(s, 2.05) == []
 
 
 def test_bat_uses_crlf_and_stops_on_error():

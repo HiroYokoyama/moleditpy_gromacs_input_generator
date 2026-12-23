@@ -85,7 +85,116 @@ def test_mdff_partial_coverage_falls_back_for_the_rest():
     doc = mdff.load_mdff(example_mdff_path("water.mdff.json"))
     # water.mdff.json covers atoms 0..5, which here are ethanol atoms: element check fires
     topo = topology.build_topology(model, doc)
-    assert any("in the force-field file but host atom" in w for w in topo.warnings)
+    assert any("in the force-field file but host atom" in e for e in topo.errors)
+
+
+def _mdff_type(name, elements, bonds, settles=None, charges=None):
+    return {
+        "name": name,
+        "atoms": [{"name": f"{e}{k}", "element": e, "type": e, "charge": (charges or {}).get(k, 0.0),
+                   "mass": 1.0 + k, "sigma": 0.3, "epsilon": 0.4} for k, e in enumerate(elements)],
+        "bonds": [{"i": i, "j": j, "r0": 0.1, "k": 1000.0} for i, j in bonds],
+        "settles": settles,
+    }
+
+
+def _document(types, system=()):
+    return mdff.parse_mdff({"format": "moleditpy-mdff", "version": 1, "molecule_types": types,
+                            "system": list(system)})
+
+
+def test_force_field_file_of_an_isomer_is_refused():
+    elements, _xyz, bonds = ethanol()
+    ether = [(0, 2), (1, 2), (0, 3), (0, 4), (0, 5), (1, 6), (1, 7), (1, 8)]
+    model = assemble([ethanol(), ethanol((8, 0, 0))])
+    assert topology.build_topology(model, _document([_mdff_type("ETH", elements, bonds)])).errors == []
+    errors = topology.build_topology(model, _document([_mdff_type("DME", elements, ether)])).errors
+    assert len(errors) == 2 and "isomer" in errors[0]
+    # no bonds in the file, or none in the molecule: nothing to compare
+    assert topology.build_topology(model, _document([_mdff_type("ETH", elements, [])])).errors == []
+
+
+def test_force_field_file_for_more_atoms_is_refused():
+    elements, _xyz, bonds = ethanol()
+    doc = _document([_mdff_type("ETH", elements, bonds)], [{"type": "ETH", "count": 2}])
+    assert "describes 18 atoms" in topology.build_topology(assemble([ethanol()]), doc).errors[0]
+
+
+def test_missing_system_list_is_inferred_for_one_type():
+    elements, _xyz, bonds = ethanol()
+    doc = _document([_mdff_type("ETH", elements, bonds)])
+    topo = topology.build_topology(assemble([ethanol(), ethanol((8, 0, 0))]), doc)
+    assert topo.errors == [] and topo.molecules() == [("ETH", 2)]
+    topo = topology.build_topology(assemble([ethanol(), water((8, 0, 0))]), doc)
+    assert "no 'system' list" in topo.errors[0]
+
+
+def test_mdff_water_with_hydrogen_first_uses_settle():
+    bonds = [(0, 1), (1, 2)]
+    doc = _document([_mdff_type("WAT", "HOH", bonds, {"i": 1, "doh": 0.09572, "dhh": 0.15139},
+                                {0: 0.4, 1: -0.8, 2: 0.4})])
+    topo = topology.build_topology(assemble([water(order="HOH")]), doc)
+    assert topo.blocks[0].atoms == [1, 0, 2] and topo.reordered
+    wat = topo.moltypes["WAT"]
+    assert [a["element"] for a in wat.atoms] == ["O", "H", "H"]
+    assert [a["mass"] for a in wat.atoms] == [2.0, 1.0, 3.0]
+    assert {frozenset(b[:2]) for b in wat.bonds} == {frozenset((0, 1)), frozenset((0, 2))}
+    itp = topology.write_itp(wat)
+    assert "[ settles ]" in itp and "[ constraints ]" not in itp
+
+
+def test_charges_are_written_so_that_many_copies_stay_neutral():
+    elements, _xyz, bonds = ethanol()
+    charges = {k: 0.1234567 for k in range(8)}
+    charges[8] = -8 * 0.1234567
+    model = assemble([ethanol((8.0 * k, 0, 0)) for k in range(60)])
+    topo = topology.build_topology(model, _document([_mdff_type("ETH", elements, bonds, None, charges)]))
+    rows = [line.split() for line in topology.write_itp(topo.moltypes["ETH"]).splitlines()
+            if len(line.split()) == 8 and line.split()[0].isdigit()]
+    assert abs(sum(float(row[6]) for row in rows)) < 1e-7  # grompp forgives 1e-6 per molecule
+    assert topo.total_charge == 0.0
+
+
+def test_small_net_charge_is_reported():
+    elements, _xyz, bonds = ethanol()
+    model = assemble([ethanol((8.0 * k, 0, 0)) for k in range(60)])
+    topo = topology.build_topology(model, _document([_mdff_type("ETH", elements, bonds, None, {0: 5e-6})]))
+    assert topo.total_charge == pytest.approx(3e-4)
+    assert any("not neutral" in w for w in topo.warnings)
+
+
+def test_built_in_water_beside_water_of_the_file_is_one_type():
+    doc = _document([_mdff_type("SOL", "OHH", [(0, 1), (0, 2)])], [{"type": "SOL", "count": 1}])
+    topo = topology.build_topology(assemble([water((8.0 * k, 0, 0)) for k in range(3)]), doc)
+    assert topo.molecules() == [("SOL", 1), ("SOL2", 2)]
+
+
+def _isotope_model(parts, masses):
+    model = assemble(parts)
+    for atom, mass in zip(model.atoms, masses):
+        atom.isotope_mass = mass
+    return model
+
+
+def test_isotope_masses_are_written():
+    topo = topology.build_topology(
+        _isotope_model([water(), ion("Li", (8, 0, 0)), ion("Li", (12, 0, 0))], [0, 2.014, 2.014, 6.015, 0]))
+    assert [a["mass"] for a in topo.moltypes["SOL"].atoms][1:] == [2.014, 2.014]
+    assert [topo.moltypes[b.moltype].atoms[0]["mass"] for b in topo.blocks[1:]] == [6.015, 6.94]
+    assert not any("isotope" in w for w in topo.warnings)
+
+
+def test_mixed_isotopes_in_rigid_water_keep_natural_masses():
+    topo = topology.build_topology(
+        _isotope_model([water(), water((8, 0, 0))], [0, 2.014, 2.014, 0, 0, 0]))
+    assert topo.moltypes["SOL"].atoms[1]["mass"] == pytest.approx(1.007947)
+    assert any("different isotopes" in w for w in topo.warnings)
+
+
+def test_isotope_missing_from_the_force_field_file_is_reported():
+    doc = _document([_mdff_type("WAT", "OHH", [(0, 1), (0, 2)])])
+    topo = topology.build_topology(_isotope_model([water()], [0, 2.0, 4.0]), doc)
+    assert any(w.startswith("1 isotope-labelled atom(s)") for w in topo.warnings)
 
 
 def test_pairs_14():

@@ -20,7 +20,7 @@ unfocused field), `main_dialog.py`, `__init__.py`.
 ## Shared modules: do NOT edit them here
 
 `cell_model.py`, `elements.py`, `cell_preview.py`, `structure_panel.py` are
-materialized from the `_periodic_shared` submodule (pinned v1.1.1) and gitignored:
+materialized from the `_periodic_shared` submodule and gitignored:
 
 ```bash
 git submodule update --init
